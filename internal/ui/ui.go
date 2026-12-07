@@ -5,6 +5,8 @@ package ui
 
 import (
 	"fmt"
+	"io"
+	"os"
 
 	"github.com/schollz/progressbar/v3"
 )
@@ -25,29 +27,40 @@ const (
 	Warning  = Yellow + "!" + Reset
 )
 
-func Print(symbol, message, detail string) {
+func fprintIndented(w io.Writer, indent, symbol, message, detail string) {
 	if detail != "" {
-		fmt.Printf("  %s %s  %s\n", symbol, message, detail)
+		fmt.Fprintf(w, "%s%s %s  %s\n", indent, symbol, message, detail)
 	} else {
-		fmt.Printf("  %s %s\n", symbol, message)
+		fmt.Fprintf(w, "%s%s %s\n", indent, symbol, message)
 	}
 }
 
-func PrintDetail(symbol, message, detail string) {
-	if detail != "" {
-		fmt.Printf("    %s %s  %s\n", symbol, message, detail)
-	} else {
-		fmt.Printf("    %s %s\n", symbol, message)
-	}
+func Fprint(w io.Writer, symbol, message, detail string) {
+	fprintIndented(w, "  ", symbol, message, detail)
 }
 
+func FprintDetail(w io.Writer, symbol, message, detail string) {
+	fprintIndented(w, "    ", symbol, message, detail)
+}
+
+func Print(symbol, message, detail string)       { Fprint(os.Stdout, symbol, message, detail) }
+func PrintDetail(symbol, message, detail string) { FprintDetail(os.Stdout, symbol, message, detail) }
+
+// ProgressBar returns a download progress bar that writes to os.Stdout.
 func ProgressBar(size int64, name string) *progressbar.ProgressBar {
-	return progressbar.NewOptions64(size,
+	return FprogressBar(os.Stdout, size, name)
+}
+
+// FprogressBar returns a download progress bar that writes to w.
+func FprogressBar(w io.Writer, size int64, name string) *progressbar.ProgressBar {
+	return progressbar.NewOptions64(
+		size,
+		progressbar.OptionSetWriter(w),
 		progressbar.OptionSetDescription("  "+Download+" "+name),
 		progressbar.OptionSetWidth(40),
 		progressbar.OptionShowBytes(true),
 		progressbar.OptionShowCount(),
-		progressbar.OptionOnCompletion(func() { fmt.Println() }),
+		progressbar.OptionOnCompletion(func() { fmt.Fprintln(w) }),
 		progressbar.OptionSetTheme(progressbar.Theme{
 			Saucer:        "█",
 			SaucerPadding: " ",

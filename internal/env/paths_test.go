@@ -97,7 +97,7 @@ func TestCheckDir(t *testing.T) {
 	}
 
 	// create it
-	os.MkdirAll(paths.LanguageDir("go", "1.22.0"), 0755)
+	os.MkdirAll(paths.LanguageDir("go", "1.22.0"), 0o755)
 
 	// now it exists
 	if !paths.CheckDir("languages", "go", "1.22.0") {
@@ -109,7 +109,7 @@ func TestCheckDir(t *testing.T) {
 		t.Error("expected false for non-existent tool dir")
 	}
 
-	os.MkdirAll(paths.ToolDir("cmake", "3.28.1"), 0755)
+	os.MkdirAll(paths.ToolDir("cmake", "3.28.1"), 0o755)
 
 	if !paths.CheckDir("tools", "cmake", "3.28.1") {
 		t.Error("expected true for existing tool dir")

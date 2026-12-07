@@ -16,59 +16,59 @@ import (
 	"github.com/spf13/cobra"
 )
 
-var envCmd = &cobra.Command{
-	Use:   "env",
-	Short: "Print resolved environment variables without changing the shell",
-	Run: func(cmd *cobra.Command, args []string) {
-		// 1. Load Config
-		cfg, result, err := config.Load("compendium.toml")
-		if err != nil {
-			ui.Print(ui.Fail, "loading config", err.Error())
-			os.Exit(1)
-		}
+// newEnvCmd returns the `compendium env` command.
+func newEnvCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "env",
+		Short: "Print resolved environment variables without changing the shell",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			out := cmd.OutOrStdout()
+			errOut := cmd.ErrOrStderr()
 
-		if result.HasErrors() {
-			for _, e := range result.Errors {
-				ui.Print(ui.Fail, e, "")
+			// 1. Load Config
+			cfg, result, err := config.Load("compendium.toml")
+			if err != nil {
+				return fmt.Errorf("loading config: %w", err)
 			}
-			os.Exit(1)
-		}
 
-		if result.HasWarnings() {
-			for _, w := range result.Warnings {
-				ui.Print(ui.Warning, w, "")
+			if result.HasErrors() {
+				for _, e := range result.Errors {
+					ui.Fprint(errOut, ui.Fail, e, "")
+				}
+				return fmt.Errorf("compendium.toml has %d error(s)", len(result.Errors))
 			}
-		}
 
-		// 2. Resolve project name
-		if cfg.Compendium.Name == "" {
-			dir, _ := os.Getwd()
-			cfg.Compendium.Name = filepath.Base(dir)
-		}
+			if result.HasWarnings() {
+				for _, w := range result.Warnings {
+					ui.Fprint(errOut, ui.Warning, w, "")
+				}
+			}
 
-		// 3. Set up paths
-		paths, err := env.NewPaths()
-		if err != nil {
-			ui.Print(ui.Fail, "setting up paths", err.Error())
-			os.Exit(1)
-		}
+			// 2. Resolve project name
+			if cfg.Compendium.Name == "" {
+				dir, _ := os.Getwd()
+				cfg.Compendium.Name = filepath.Base(dir)
+			}
 
-		_, envVars, warnings := shell.ResolveEnv(*cfg, paths)
-		for _, w := range warnings {
-			ui.Print(ui.Warning, w, "")
-		}
+			// 3. Set up paths
+			paths, err := env.NewPaths()
+			if err != nil {
+				return fmt.Errorf("setting up paths: %w", err)
+			}
 
-		fmt.Println()
-		fmt.Println("Environment variables:")
-		w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-		_, _ = fmt.Fprintln(w, "  NAME\tACTION\tVALUE")
-		for _, v := range envVars {
-			_, _ = fmt.Fprintf(w, "  %s\t%s\t%s\n", v.Name, v.Action, v.Value)
-		}
-		_ = w.Flush()
-	},
-}
+			_, envVars, warnings := shell.ResolveEnv(*cfg, paths)
+			for _, w := range warnings {
+				ui.Fprint(errOut, ui.Warning, w, "")
+			}
 
-func init() {
-	rootCmd.AddCommand(envCmd)
+			fmt.Fprintln(out)
+			fmt.Fprintln(out, "Environment variables:")
+			w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+			fmt.Fprintln(w, "  NAME\tACTION\tVALUE")
+			for _, v := range envVars {
+				fmt.Fprintf(w, "  %s\t%s\t%s\n", v.Name, v.Action, v.Value)
+			}
+			return w.Flush()
+		},
+	}
 }
