@@ -13,6 +13,25 @@ import (
 	"github.com/spf13/cobra"
 )
 
+// Flag rule: before adding a knob, ask "is this a property of the project,
+// or of this invocation?"
+//
+//   - Invocation: a flag. It changes how this one run behaves.
+//   - Project: a compendium.toml setting, so every teammate and CI gets it
+//     without remembering to pass anything. A flag may override it for one run.
+//
+// Current flags:
+//
+//	install --frozen         invocation: this run must not resolve (CI)
+//	install --locked         invocation: alias for --frozen
+//	install --allow-partial  invocation: accept a platform gap this time
+//
+// Planned:
+//
+//	--with-packages          project: compendium.toml setting, flag overrides
+//
+// Flag state lives in each command's constructor (e.g. installOpts), never
+// in package-level variables, so commands built in tests don't share state.
 func newRootCmd() *cobra.Command {
 	root := &cobra.Command{
 		Use:           "compendium",
