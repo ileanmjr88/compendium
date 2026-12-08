@@ -7,6 +7,7 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -25,142 +26,159 @@ import (
 	"github.com/spf13/cobra"
 )
 
-var installCmd = &cobra.Command{
-	Use:   "install",
-	Short: "Install everything declared in compendium.toml",
-	Run: func(cmd *cobra.Command, args []string) {
-		// 1. Load config
-		cfg, result, err := config.Load("compendium.toml")
-		if err != nil {
-			ui.Print(ui.Fail, "loading config", err.Error())
-			os.Exit(1)
-		}
-		if result.HasErrors() {
-			for _, e := range result.Errors {
-				ui.Print(ui.Fail, e, "")
-			}
-			os.Exit(1)
-		}
-		for _, w := range result.Warnings {
-			ui.Print(ui.Warning, w, "")
-		}
+// installOpts holds the flag values for one `compendium install` run. Each
+// newInstallCmd call gets its own, so tests never share flag state.
+type installOpts struct {
+	// frozen fails the install if compendium.toml has drifted from
+	// compendium.lock. Set by --frozen and its alias --locked.
+	frozen bool
 
-		// 2. Load the lock (empty on a first run, fail if corrupt) and diff the
-		// toml against it to see what changed.
-		lock := &lockfile.Lockfile{}
-		lockExisted := false
-		lfLoaded, err := lockfile.Load("compendium.lock")
-		switch {
-		case err == nil:
-			lock = lfLoaded
-			lockExisted = true
-		case errors.Is(err, os.ErrNotExist):
-			// no lock file → first run, keep the empty lock
-		default:
-			ui.Print(ui.Fail, "loading lockfile", err.Error())
-			os.Exit(1)
-		}
-
-		// Hash every declared ecosystem lockfile before diffing: Diff compares
-		// these against what the lock recorded, and buildResolved writes the new
-		// values back. A missing or unreadable file is fatal during install.
-		pkgs, err := resolvePackages(".", cfg.Packages)
-		if err != nil {
-			ui.Print(ui.Fail, "checking package lockfiles", err.Error())
-			os.Exit(1)
-		}
-
-		changes := lockfile.Diff(*cfg, lock, pkgDigests(pkgs), runtime.GOOS, runtime.GOARCH)
-		if frozen && len(changes) > 0 {
-			ui.Print(ui.Fail, "compendium.lock is out of date", "run `compendium install` to update it")
-			os.Exit(1)
-		}
-
-		// 3. Set up paths
-		paths, err := env.NewPaths()
-		if err != nil {
-			ui.Print(ui.Fail, "setting up paths", err.Error())
-			os.Exit(1)
-		}
-		if err := paths.EnsureDirs(); err != nil {
-			ui.Print(ui.Fail, "creating directories", err.Error())
-			os.Exit(1)
-		}
-
-		// Resolve project name: explicit or cwd basename
-		if cfg.Compendium.Name == "" {
-			dir, _ := os.Getwd()
-			cfg.Compendium.Name = filepath.Base(dir)
-		}
-
-		// 4. Resolve install items from config
-		items := installer.Resolve(*cfg)
-
-		indexURL := registry.ResolveSource("public")
-		ui.Print(ui.Action, "fetching index", "public")
-		client, err := registry.NewClient(indexURL)
-		if err != nil {
-			ui.Print(ui.Fail, "fetching index", err.Error())
-			os.Exit(1)
-		}
-		ui.Print(ui.Success, "index ok", "")
-
-		if err := installer.ValidateDeps(items, client, *cfg); err != nil {
-			ui.Print(ui.Fail, "dependency check", err.Error())
-			os.Exit(1)
-		}
-
-		// 5. Filter out already installed
-		items = installer.FilterInstalled(items, paths)
-
-		// 6. Download, verify, and extract (skip if nothing to install)
-		if len(items) == 0 {
-			ui.Print(ui.Success, "languages/tools already installed", "")
-		} else {
-			if err := installer.DownloadVerify(items, paths, client); err != nil {
-				ui.Print(ui.Fail, "install failed", err.Error())
-				os.Exit(1)
-			}
-		}
-
-		// 7. Set up project dirs (venvs, etc.) — always runs so project-level
-		// state (venv version, go workspace) reflects the current config even
-		// when all languages/tools were already installed globally.
-		if err := ensureProjectDirs(*cfg, paths); err != nil {
-			ui.Print(ui.Fail, "creating project directories", err.Error())
-			os.Exit(1)
-		}
-
-		// 8. Update the lock only when something changed. A true no-op leaves the
-		// file untouched: no rewrite, no meta drift.
-		if len(changes) == 0 && lockExisted {
-			ui.Print(ui.Success, "lockfile up to date", "")
-		} else {
-			platforms := unionPlatforms(lock.Meta.Platforms, []string{runtime.GOOS + "-" + runtime.GOARCH})
-			resolved, err := buildResolved(changes, client, pkgs, platforms)
-			if err != nil {
-				ui.Print(ui.Fail, "resolving lockfile entries", err.Error())
-				os.Exit(1)
-			}
-			lock.Apply(changes, resolved)
-			// Rebuild meta (schema/project/version/registry) but preserve the
-			// grow-only platform set. buildMeta seeds only the current platform;
-			// folding it into what the lock already carried — from Apply and from
-			// other machines — keeps us from dropping platforms on every install.
-			meta := buildMeta(*cfg, client)
-			meta.Platforms = unionPlatforms(lock.Meta.Platforms, meta.Platforms)
-			lock.Meta = meta
-			if err := lockfile.Write("compendium.lock", lock); err != nil {
-				ui.Print(ui.Fail, "writing lockfile", err.Error())
-				os.Exit(1)
-			}
-		}
-
-		ui.Print(ui.Success, "environment ready", "")
-	},
+	// allowPartial lets an install proceed when the registry has no build of
+	// a requested version for a platform the lock already covers. Off by
+	// default: silently narrowing platform coverage is the failure ION-29
+	// exists to prevent.
+	allowPartial bool
 }
 
-func ensureProjectDirs(cfg config.Config, paths *env.Paths) error {
+// newInstallCmd returns the `compendium install` command.
+func newInstallCmd() *cobra.Command {
+	var opts installOpts
+
+	cmd := &cobra.Command{
+		Use:   "install",
+		Short: "Install everything declared in compendium.toml",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			out := cmd.OutOrStdout()
+			errOut := cmd.ErrOrStderr()
+
+			// 1. Load config
+			cfg, result, err := config.Load("compendium.toml")
+			if err != nil {
+				return fmt.Errorf("loading config: %w", err)
+			}
+			if result.HasErrors() {
+				for _, e := range result.Errors {
+					ui.Fprint(errOut, ui.Fail, e, "")
+				}
+				return fmt.Errorf("compendium.toml has %d error(s)", len(result.Errors))
+			}
+			for _, w := range result.Warnings {
+				ui.Fprint(errOut, ui.Warning, w, "")
+			}
+
+			// 2. Load the lock (empty on a first run, fail if corrupt) and diff the
+			// toml against it to see what changed.
+			lock := &lockfile.Lockfile{}
+			lockExisted := false
+			lfLoaded, err := lockfile.Load("compendium.lock")
+			switch {
+			case err == nil:
+				lock = lfLoaded
+				lockExisted = true
+			case errors.Is(err, os.ErrNotExist):
+				// no lock file → first run, keep the empty lock
+			default:
+				return fmt.Errorf("loading lockfile: %w", err)
+			}
+
+			// Hash every declared ecosystem lockfile before diffing: Diff compares
+			// these against what the lock recorded, and buildResolved writes the new
+			// values back. A missing or unreadable file is fatal during install.
+			pkgs, err := resolvePackages(".", cfg.Packages)
+			if err != nil {
+				return fmt.Errorf("checking package lockfiles: %w", err)
+			}
+
+			changes := lockfile.Diff(*cfg, lock, pkgDigests(pkgs), runtime.GOOS, runtime.GOARCH)
+			if opts.frozen && len(changes) > 0 {
+				return errors.New("compendium.lock is out of date: run `compendium install` to update it")
+			}
+
+			// 3. Set up paths
+			paths, err := env.NewPaths()
+			if err != nil {
+				return fmt.Errorf("setting up paths: %w", err)
+			}
+			if err := paths.EnsureDirs(); err != nil {
+				return fmt.Errorf("creating directories: %w", err)
+			}
+
+			// Resolve project name: explicit or cwd basename
+			if cfg.Compendium.Name == "" {
+				dir, _ := os.Getwd()
+				cfg.Compendium.Name = filepath.Base(dir)
+			}
+
+			// 4. Resolve install items from config
+			items := installer.Resolve(*cfg)
+
+			indexURL := registry.ResolveSource("public")
+			ui.Fprint(out, ui.Action, "fetching index", "public")
+			client, err := registry.NewClient(indexURL)
+			if err != nil {
+				return err // NewClient already prefixes "fetching index: "
+			}
+			ui.Fprint(out, ui.Success, "index ok", "")
+
+			if err := installer.ValidateDeps(items, client, *cfg); err != nil {
+				return fmt.Errorf("dependency check: %w", err)
+			}
+
+			// 5. Filter out already installed
+			items = installer.FilterInstalled(items, paths)
+
+			// 6. Download, verify, and extract (skip if nothing to install)
+			if len(items) == 0 {
+				ui.Fprint(out, ui.Success, "languages/tools already installed", "")
+			} else {
+				if err := installer.DownloadVerify(items, paths, client); err != nil {
+					return fmt.Errorf("install failed: %w", err)
+				}
+			}
+
+			// 7. Set up project dirs (venvs, etc.) — always runs so project-level
+			// state (venv version, go workspace) reflects the current config even
+			// when all languages/tools were already installed globally.
+			if err := ensureProjectDirs(errOut, *cfg, paths); err != nil {
+				return fmt.Errorf("creating project directories: %w", err)
+			}
+
+			// 8. Update the lock only when something changed. A true no-op leaves the
+			// file untouched: no rewrite, no meta drift.
+			if len(changes) == 0 && lockExisted {
+				ui.Fprint(out, ui.Success, "lockfile up to date", "")
+			} else {
+				platforms := unionPlatforms(lock.Meta.Platforms, []string{runtime.GOOS + "-" + runtime.GOARCH})
+				resolved, err := buildResolved(errOut, changes, client, pkgs, platforms, opts.allowPartial)
+				if err != nil {
+					return fmt.Errorf("resolving lockfile entries: %w", err)
+				}
+				lock.Apply(changes, resolved)
+				// Rebuild meta (schema/project/version/registry) but preserve the
+				// grow-only platform set. buildMeta seeds only the current platform;
+				// folding it into what the lock already carried — from Apply and from
+				// other machines — keeps us from dropping platforms on every install.
+				meta := buildMeta(*cfg, client)
+				meta.Platforms = unionPlatforms(lock.Meta.Platforms, meta.Platforms)
+				lock.Meta = meta
+				if err := lockfile.Write("compendium.lock", lock); err != nil {
+					return fmt.Errorf("writing lockfile: %w", err)
+				}
+			}
+
+			ui.Fprint(out, ui.Success, "environment ready", "")
+			return nil
+		},
+	}
+
+	cmd.Flags().BoolVar(&opts.frozen, "frozen", false, "fail if compendium.toml has drifted from compendium.lock")
+	cmd.Flags().BoolVar(&opts.frozen, "locked", false, "alias for --frozen")
+	cmd.Flags().BoolVar(&opts.allowPartial, "allow-partial", false, "allow a version with no build for a platform the lock already covers")
+
+	return cmd
+}
+
+func ensureProjectDirs(w io.Writer, cfg config.Config, paths *env.Paths) error {
 	projectDir := paths.ProjectDir(cfg.Compendium.Name)
 
 	// Go workspace
@@ -190,7 +208,7 @@ func ensureProjectDirs(cfg config.Config, paths *env.Paths) error {
 
 		if needsCreate {
 			if versionChanged {
-				ui.Print(ui.Warning, "python version changed", "venv recreated — reinstall packages")
+				ui.Fprint(w, ui.Warning, "python version changed", "venv recreated — reinstall packages")
 			}
 			_ = os.RemoveAll(venvDir)
 			pythonBin := filepath.Join(paths.LanguageDir("python", desired), "bin", "python3")
@@ -231,6 +249,10 @@ func readVenvVersion(cfgPath string) (string, error) {
 		}
 	}
 
+	if err := scanner.Err(); err != nil {
+		return "", fmt.Errorf("reading %s: %w", cfgPath, err)
+	}
+
 	return "", fmt.Errorf("version not found in %s", cfgPath)
 }
 
@@ -239,7 +261,7 @@ func readVenvVersion(cfgPath string) (string, error) {
 // (*Lockfile).Apply can upsert each into the right slice. Removed changes need
 // no lookup. MVP records only the current platform's artifact; cross-platform
 // population is a follow-up.
-func buildResolved(changes []lockfile.Change, client *registry.Client, pkgs map[string]pkglock.Result, platforms []string) (lockfile.Resolved, error) {
+func buildResolved(w io.Writer, changes []lockfile.Change, client *registry.Client, pkgs map[string]pkglock.Result, platforms []string, allowPartial bool) (lockfile.Resolved, error) {
 	res := lockfile.Resolved{
 		Languages: map[string]lockfile.Entry{},
 		Tools:     map[string]lockfile.Entry{},
@@ -278,7 +300,7 @@ func buildResolved(changes []lockfile.Change, client *registry.Client, pkgs map[
 			// install. Fail here, where the person choosing the version can still
 			// choose a different one, rather than warn and let them find out.
 			for _, p := range skipped {
-				ui.Print(ui.Warning, c.Name, "no artifact for "+p)
+				ui.Fprint(w, ui.Warning, c.Name, "no artifact for "+p)
 			}
 			if len(skipped) > 0 && !allowPartial {
 				return res, fmt.Errorf(
@@ -402,18 +424,4 @@ func unionPlatforms(base, add []string) []string {
 		}
 	}
 	return base
-}
-
-var frozen bool
-
-// allowPartial lets an install proceed when the registry has no build of a
-// requested version for a platform the lock already covers. Off by default:
-// silently narrowing platform coverage is the failure ION-29 exists to prevent.
-var allowPartial bool
-
-func init() {
-	rootCmd.AddCommand(installCmd)
-	installCmd.Flags().BoolVar(&frozen, "frozen", false, "fail if compendium.toml has drifted from compendium.lock")
-	installCmd.Flags().BoolVar(&frozen, "locked", false, "alias for --frozen")
-	installCmd.Flags().BoolVar(&allowPartial, "allow-partial", false, "allow a version with no build for a platform the lock already covers")
 }

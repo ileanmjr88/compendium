@@ -4,6 +4,7 @@
 package ui
 
 import (
+	"bytes"
 	"io"
 	"os"
 	"strings"
@@ -118,5 +119,67 @@ func TestSymbols(t *testing.T) {
 	}
 	if !strings.Contains(Warning, "!") {
 		t.Errorf("Warning should contain !")
+	}
+}
+
+func TestFprint(t *testing.T) {
+	tests := []struct {
+		name   string
+		print  func(w io.Writer, symbol, message, detail string)
+		symbol string
+		msg    string
+		detail string
+		want   string
+	}{
+		{"Fprint with detail", Fprint, Success, "checksum ok", "sha256:abc", "  " + Success + " checksum ok  sha256:abc\n"},
+		{"Fprint without detail", Fprint, Action, "resolving", "", "  " + Action + " resolving\n"},
+		{"FprintDetail with detail", FprintDetail, Success, "go 1.22.0", "already installed", "    " + Success + " go 1.22.0  already installed\n"},
+		{"FprintDetail without detail", FprintDetail, Action, "cmake 3.28.1", "", "    " + Action + " cmake 3.28.1\n"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			tc.print(&buf, tc.symbol, tc.msg, tc.detail)
+
+			if got := buf.String(); got != tc.want {
+				t.Errorf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// Print and PrintDetail are wrappers; check they still reach stdout with the
+// same bytes the F versions produce.
+func TestPrintWrappersUseStdout(t *testing.T) {
+	var want bytes.Buffer
+	Fprint(&want, Success, "ok", "detail")
+	FprintDetail(&want, Warning, "nested", "")
+
+	got := captureOutput(func() {
+		Print(Success, "ok", "detail")
+		PrintDetail(Warning, "nested", "")
+	})
+
+	if got != want.String() {
+		t.Errorf("got %q, want %q", got, want.String())
+	}
+}
+
+func TestFprogressBar(t *testing.T) {
+	var buf bytes.Buffer
+	bar := FprogressBar(&buf, 1024, "go")
+
+	if err := bar.Add(1024); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+
+	out := buf.String()
+	if !strings.Contains(out, "go") {
+		t.Errorf("bar output missing name %q, got %q", "go", out)
+	}
+	// OnCompletion must write its newline to w, not to stdout.
+	if !strings.HasSuffix(out, "\n") {
+		t.Errorf("bar output should end with the completion newline, got %q", out)
 	}
 }
