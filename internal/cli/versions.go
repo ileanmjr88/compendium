@@ -24,7 +24,7 @@ func newVersionsCmd(indexURL string) *cobra.Command {
 
 			client, err := registry.NewClient(indexURL)
 			if err != nil {
-				return fmt.Errorf("fetching index: %w", err)
+				return err // registry already prefixes "fetching index:"
 			}
 
 			if len(args) == 0 {
