@@ -38,6 +38,17 @@ type Artifact struct {
 	LinkBinFrom string `json:"link_bin_from,omitempty"`
 }
 
+func (v VersionEntry) MarshalJSON() ([]byte, error) {
+	flat := map[string]any{}
+	for k, val := range v.Platforms {
+		flat[k] = val
+	}
+	if len(v.Depends) > 0 {
+		flat["depends"] = v.Depends
+	}
+	return json.Marshal(flat)
+}
+
 func (v *VersionEntry) UnmarshalJSON(data []byte) error {
 	raw := map[string]json.RawMessage{}
 	if err := json.Unmarshal(data, &raw); err != nil {
