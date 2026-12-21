@@ -1,11 +1,12 @@
 // Copyright 2026 Ilean Monterrubio Jr
 // SPDX-License-Identifier: Apache-2.0
 
+// Package registry fetches and resolves language and tool manifests.
 package registry
 
 import "encoding/json"
 
-// The entire index.json
+// Index represents the top-level registry index.json manifest.
 type Index struct {
 	Version   string                `json:"version"`
 	UpdatedAt string                `json:"updated_at"`
