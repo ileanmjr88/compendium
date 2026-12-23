@@ -18,7 +18,7 @@ import (
 	"github.com/ileanmjr88/compendium/internal/registry"
 )
 
-const testContentInstaller = "hello install cmd!"
+const DefaultTarContent = "hello install cmd!"
 
 // FileKind is the index bucket a TestFile is listed under.
 type FileKind string
@@ -50,7 +50,7 @@ func CreateTarContent(t *testing.T) []byte {
 	t.Helper()
 	var buf bytes.Buffer
 	tw := tar.NewWriter(&buf)
-	content := []byte(testContentInstaller)
+	content := []byte(DefaultTarContent)
 
 	if err := tw.WriteHeader(&tar.Header{
 		Name: "hello.txt",
@@ -148,8 +148,11 @@ func NewServer(t *testing.T, version string, files ...TestFile) string {
 			t.Fatalf("registrytest: %s has unknown kind %q", file.Name, file.Kind)
 		}
 
-		for _, ver := range file.File {
-			for _, archMap := range ver.Platforms {
+		cloned := make(registry.ToolFile, len(file.File))
+		for verKey, ver := range file.File {
+			platforms := make(registry.PlatformMap, len(ver.Platforms))
+			for osName, archMap := range ver.Platforms {
+				arches := make(registry.ArchMap, len(archMap))
 				for arch, art := range archMap {
 					if art.URL == "" {
 						art.URL = srv.URL + tarPath
@@ -160,13 +163,18 @@ func NewServer(t *testing.T, version string, files ...TestFile) string {
 					if art.Size == 0 {
 						art.Size = int64(len(tarball))
 					}
-					archMap[arch] = art
+					arches[arch] = art
 				}
+				platforms[osName] = arches
+			}
+			cloned[verKey] = registry.VersionEntry{
+				Depends:   ver.Depends,
+				Platforms: platforms,
 			}
 		}
 
 		mux.HandleFunc("/"+entry.File, func(w http.ResponseWriter, r *http.Request) {
-			if err := json.NewEncoder(w).Encode(file.File); err != nil {
+			if err := json.NewEncoder(w).Encode(cloned); err != nil {
 				t.Errorf("registrytest: encoding %s: %v", entry.File, err)
 			}
 		})

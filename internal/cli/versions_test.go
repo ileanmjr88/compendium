@@ -5,12 +5,11 @@ package cli
 
 import (
 	"bytes"
-	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/ileanmjr88/compendium/internal/registry"
+	"github.com/ileanmjr88/compendium/internal/registry/registrytest"
 )
 
 func TestPrintOne(t *testing.T) {
@@ -100,41 +99,29 @@ func TestPrintAll(t *testing.T) {
 	}
 }
 
-// Fake registry: an index plus one per-tool file. ListVersions fetches the
-// tool file using the index's "file" path, relative to the index URL.
-const testIndexJSON = `{
-  "version": "2",
-  "languages": {
-    "go": {"latest": "1.22.0", "versions": 2, "file": "languages/go.json"}
-  },
-  "tools": {
-    "cmake": {"latest": "3.28.0", "versions": 1, "file": "tools/cmake.json"}
-  }
-}`
+var testLangGoFile = registrytest.TestFile{
+	Name:       "go",
+	Kind:       registrytest.LanguagesFile,
+	IndexEntry: registry.IndexEntry{Latest: "1.22.0"},
+	File: registry.ToolFile{
+		"1.21.0": {},
+		"1.22.0": {},
+	},
+}
 
-// Only the version keys matter to ListVersions; platform data can be empty.
-const testGoToolJSON = `{"1.21.0": {}, "1.22.0": {}}`
-
-func newFakeRegistry(t *testing.T) *httptest.Server {
-	t.Helper()
-
-	mux := http.NewServeMux()
-	serve := func(path, body string) {
-		mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(body))
-		})
-	}
-	serve("/index.json", testIndexJSON)
-	serve("/languages/go.json", testGoToolJSON)
-
-	srv := httptest.NewServer(mux)
-	t.Cleanup(srv.Close)
-	return srv
+var testToolCmakeFile = registrytest.TestFile{
+	Name:       "cmake",
+	Kind:       registrytest.ToolFile,
+	IndexEntry: registry.IndexEntry{Latest: "3.28.0"},
+	File: registry.ToolFile{
+		"3.28.0": {},
+	},
 }
 
 func TestVersionsCmd(t *testing.T) {
-	srv := newFakeRegistry(t)
+	indexSchemaVer := "2"
+	srv := registrytest.NewServer(t, indexSchemaVer, testLangGoFile, testToolCmakeFile)
+	baseURL := strings.TrimSuffix(srv, "/index.json")
 
 	tests := []struct {
 		name    string
@@ -177,7 +164,7 @@ func TestVersionsCmd(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			cmd := newVersionsCmd(srv.URL + tc.path)
+			cmd := newVersionsCmd(baseURL + tc.path)
 
 			var out, errOut bytes.Buffer
 			cmd.SetOut(&out)
