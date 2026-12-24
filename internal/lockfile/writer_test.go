@@ -197,3 +197,25 @@ func firstLines(b []byte, n int) string {
 	}
 	return strings.Join(lines, "\n")
 }
+
+func TestWritePermissions(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "compendium.lock")
+	lf, err := Load(filepath.Join("testdata", "golden.toml"))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	if err = Write(path, lf); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("reading Stat: %v", err)
+	}
+	got := info.Mode().Perm()
+	if got != 0o644 {
+		t.Errorf("permission incorrect got: %#o, want: 0644", got)
+	}
+}

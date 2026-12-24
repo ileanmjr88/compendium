@@ -51,6 +51,11 @@ func Write(path string, lf *Lockfile) error {
 	}
 	defer func() { _ = os.Remove(tmp.Name()) }()
 
+	if err := tmp.Chmod(0o644); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+
 	if _, err := tmp.Write(buf.Bytes()); err != nil {
 		_ = tmp.Close()
 		return err
