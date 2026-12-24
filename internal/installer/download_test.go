@@ -4,8 +4,6 @@
 package installer
 
 import (
-	"crypto/sha256"
-	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -13,6 +11,7 @@ import (
 
 	"github.com/ileanmjr88/compendium/internal/env"
 	"github.com/ileanmjr88/compendium/internal/registry"
+	"github.com/ileanmjr88/compendium/internal/registry/registrytest"
 )
 
 // newClientForTest constructs a *registry.Client pointed at the given test
@@ -20,31 +19,46 @@ import (
 // a bug in DownloadVerify.
 func newClientForTest(t *testing.T, serverURL string) *registry.Client {
 	t.Helper()
-	c, err := registry.NewClient(serverURL + "/index.json")
+	c, err := registry.NewClient(serverURL)
 	if err != nil {
 		t.Fatalf("registry.NewClient: %v", err)
 	}
 	return c
 }
 
+func goTestFile(art registry.Artifact) registrytest.TestFile {
+	return registrytest.TestFile{
+		Name:       "go",
+		Kind:       registrytest.LanguagesFile,
+		IndexEntry: registry.IndexEntry{Latest: "1.22.0"},
+		File: registry.ToolFile{
+			"1.22.0": {
+				Platforms: registry.PlatformMap{
+					runtime.GOOS: {runtime.GOARCH: art},
+				},
+			},
+		},
+	}
+}
+
+func cmakeTestFile(art registry.Artifact) registrytest.TestFile {
+	return registrytest.TestFile{
+		Name:       "cmake",
+		Kind:       registrytest.ToolFile,
+		IndexEntry: registry.IndexEntry{Latest: "3.28.1"},
+		File: registry.ToolFile{
+			"3.28.1": {
+				Platforms: registry.PlatformMap{
+					runtime.GOOS: {runtime.GOARCH: art},
+				},
+			},
+		},
+	}
+}
+
 func TestDownloadVerify(t *testing.T) {
-	tarData := createTarContent(t)
-	setupDir := t.TempDir()
-	tarballPath := filepath.Join(setupDir, "test.tar.gz")
-	compressGzip(t, tarData, tarballPath)
-
-	tarballBytes, _ := os.ReadFile(tarballPath)
-	hash := sha256.Sum256(tarballBytes)
-	checksum := fmt.Sprintf("sha256:%x", hash)
-
 	t.Run("success", func(t *testing.T) {
-		files := &registryFiles{}
-		server := startTestServer(t, files, tarballPath)
-		defer server.Close()
-
-		files.index = buildIndex()
-		files.goFile = buildGoFile(server.URL, checksum, len(tarballBytes))
-		files.cmakeFile = buildCmakeFile(server.URL, checksum, len(tarballBytes))
+		server := registrytest.NewServer(t, "2", goTestFile(registry.Artifact{}))
 
 		tmpDir := t.TempDir()
 		paths := env.NewPathsWithRoot(filepath.Join(tmpDir, "compendium"))
@@ -54,7 +68,7 @@ func TestDownloadVerify(t *testing.T) {
 			{Name: "go", Version: "1.22.0", Kind: "languages", Platform: runtime.GOOS, Arch: runtime.GOARCH},
 		}
 
-		err := DownloadVerify(items, paths, newClientForTest(t, server.URL))
+		err := DownloadVerify(items, paths, newClientForTest(t, server))
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -64,20 +78,14 @@ func TestDownloadVerify(t *testing.T) {
 		if err != nil {
 			t.Fatalf("expected extracted file: %v", err)
 		}
-		if string(data) != testContentInstaller {
-			t.Errorf("expected '%s', got '%s'", testContentInstaller, data)
+		if string(data) != registrytest.DefaultTarContent {
+			t.Errorf("expected '%s', got '%s'", registrytest.DefaultTarContent, data)
 		}
 	})
 
 	t.Run("bad checksum", func(t *testing.T) {
-		files := &registryFiles{}
-		server := startTestServer(t, files, tarballPath)
-		defer server.Close()
-
 		badChecksum := "sha256:0000000000000000000000000000000000000000000000000000000000000000"
-		files.index = buildIndex()
-		files.goFile = buildGoFile(server.URL, badChecksum, len(tarballBytes))
-		files.cmakeFile = buildCmakeFile(server.URL, checksum, len(tarballBytes))
+		server := registrytest.NewServer(t, "2", goTestFile(registry.Artifact{Checksum: badChecksum}))
 
 		tmpDir := t.TempDir()
 		paths := env.NewPathsWithRoot(filepath.Join(tmpDir, "compendium"))
@@ -87,20 +95,14 @@ func TestDownloadVerify(t *testing.T) {
 			{Name: "go", Version: "1.22.0", Kind: "languages", Platform: runtime.GOOS, Arch: runtime.GOARCH},
 		}
 
-		err := DownloadVerify(items, paths, newClientForTest(t, server.URL))
+		err := DownloadVerify(items, paths, newClientForTest(t, server))
 		if err == nil {
 			t.Error("expected error for bad checksum")
 		}
 	})
 
 	t.Run("registry lookup fails", func(t *testing.T) {
-		files := &registryFiles{}
-		server := startTestServer(t, files, tarballPath)
-		defer server.Close()
-
-		files.index = buildIndex()
-		files.goFile = buildGoFile(server.URL, checksum, len(tarballBytes))
-		files.cmakeFile = buildCmakeFile(server.URL, checksum, len(tarballBytes))
+		server := registrytest.NewServer(t, "2", goTestFile(registry.Artifact{}))
 
 		tmpDir := t.TempDir()
 		paths := env.NewPathsWithRoot(filepath.Join(tmpDir, "compendium"))
@@ -111,27 +113,15 @@ func TestDownloadVerify(t *testing.T) {
 			{Name: "rust", Version: "1.77.0", Kind: "languages", Platform: runtime.GOOS, Arch: runtime.GOARCH},
 		}
 
-		err := DownloadVerify(items, paths, newClientForTest(t, server.URL))
+		err := DownloadVerify(items, paths, newClientForTest(t, server))
 		if err == nil {
 			t.Error("expected error for tool not in index")
 		}
 	})
 
 	t.Run("bad artifact URL", func(t *testing.T) {
-		files := &registryFiles{}
-		server := startTestServer(t, files, tarballPath)
-		defer server.Close()
-
-		files.index = buildIndex()
 		// Point the artifact URL at an unreachable host.
-		files.goFile = fmt.Sprintf(`{
-			"1.22.0": {
-				"%s": {
-					"%s": {"url":"http://localhost:99999/test.tar.gz","checksum":"%s","size":%d,"strip":0}
-				}
-			}
-		}`, runtime.GOOS, runtime.GOARCH, checksum, len(tarballBytes))
-		files.cmakeFile = buildCmakeFile(server.URL, checksum, len(tarballBytes))
+		server := registrytest.NewServer(t, "2", goTestFile(registry.Artifact{URL: "http://localhost:99999/test.tar.gz"}))
 
 		tmpDir := t.TempDir()
 		paths := env.NewPathsWithRoot(filepath.Join(tmpDir, "compendium"))
@@ -141,20 +131,14 @@ func TestDownloadVerify(t *testing.T) {
 			{Name: "go", Version: "1.22.0", Kind: "languages", Platform: runtime.GOOS, Arch: runtime.GOARCH},
 		}
 
-		err := DownloadVerify(items, paths, newClientForTest(t, server.URL))
+		err := DownloadVerify(items, paths, newClientForTest(t, server))
 		if err == nil {
 			t.Error("expected error for unreachable artifact URL")
 		}
 	})
 
 	t.Run("success with tool", func(t *testing.T) {
-		files := &registryFiles{}
-		server := startTestServer(t, files, tarballPath)
-		defer server.Close()
-
-		files.index = buildIndex()
-		files.goFile = buildGoFile(server.URL, checksum, len(tarballBytes))
-		files.cmakeFile = buildCmakeFile(server.URL, checksum, len(tarballBytes))
+		server := registrytest.NewServer(t, "2", cmakeTestFile(registry.Artifact{}))
 
 		tmpDir := t.TempDir()
 		paths := env.NewPathsWithRoot(filepath.Join(tmpDir, "compendium"))
@@ -164,7 +148,7 @@ func TestDownloadVerify(t *testing.T) {
 			{Name: "cmake", Version: "3.28.1", Kind: "tools", Platform: runtime.GOOS, Arch: runtime.GOARCH},
 		}
 
-		err := DownloadVerify(items, paths, newClientForTest(t, server.URL))
+		err := DownloadVerify(items, paths, newClientForTest(t, server))
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -174,32 +158,20 @@ func TestDownloadVerify(t *testing.T) {
 		if err != nil {
 			t.Fatalf("expected extracted file: %v", err)
 		}
-		if string(data) != testContentInstaller {
-			t.Errorf("expected '%s', got '%s'", testContentInstaller, data)
+		if string(data) != registrytest.DefaultTarContent {
+			t.Errorf("expected '%s', got '%s'", registrytest.DefaultTarContent, data)
 		}
 	})
 }
 
 func TestDownloadVerifyLinkBinFrom(t *testing.T) {
 	t.Run("creates symlink to app-bundle bin", func(t *testing.T) {
-		tarData := createTarFromFiles(t, []tarFile{
-			{name: "CMake.app/Contents/bin/cmake", content: []byte("fake-binary"), mode: 0755},
+		tarData := registrytest.CreateTarFromFiles(t, []registrytest.TarFile{
+			{Name: "CMake.app/Contents/bin/cmake", Content: []byte("fake-binary"), Mode: 0o755},
 		})
-		setupDir := t.TempDir()
-		tarballPath := filepath.Join(setupDir, "test.tar.gz")
-		compressGzip(t, tarData, tarballPath)
-
-		tarballBytes, _ := os.ReadFile(tarballPath)
-		hash := sha256.Sum256(tarballBytes)
-		checksum := fmt.Sprintf("sha256:%x", hash)
-
-		files := &registryFiles{}
-		server := startTestServer(t, files, tarballPath)
-		defer server.Close()
-
-		files.index = buildIndex()
-		files.goFile = buildGoFile(server.URL, checksum, len(tarballBytes))
-		files.cmakeFile = buildCmakeFileWithLinkBin(server.URL, checksum, len(tarballBytes), "CMake.app/Contents/bin")
+		cmakeFile := cmakeTestFile(registry.Artifact{LinkBinFrom: "CMake.app/Contents/bin"})
+		cmakeFile.Tarball = registrytest.CompressGzip(t, tarData)
+		server := registrytest.NewServer(t, "2", cmakeFile)
 
 		tmpDir := t.TempDir()
 		paths := env.NewPathsWithRoot(filepath.Join(tmpDir, "compendium"))
@@ -209,7 +181,7 @@ func TestDownloadVerifyLinkBinFrom(t *testing.T) {
 			{Name: "cmake", Version: "3.28.1", Kind: "tools", Platform: runtime.GOOS, Arch: runtime.GOARCH},
 		}
 
-		if err := DownloadVerify(items, paths, newClientForTest(t, server.URL)); err != nil {
+		if err := DownloadVerify(items, paths, newClientForTest(t, server)); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 
@@ -241,24 +213,12 @@ func TestDownloadVerifyLinkBinFrom(t *testing.T) {
 
 	t.Run("errors when link_bin_from target missing after extract", func(t *testing.T) {
 		// Tarball does NOT contain CMake.app/, so the link target won't exist.
-		tarData := createTarFromFiles(t, []tarFile{
-			{name: "hello.txt", content: []byte("not a real install"), mode: 0644},
+		tarData := registrytest.CreateTarFromFiles(t, []registrytest.TarFile{
+			{Name: "hello.txt", Content: []byte("not a real install"), Mode: 0o644},
 		})
-		setupDir := t.TempDir()
-		tarballPath := filepath.Join(setupDir, "test.tar.gz")
-		compressGzip(t, tarData, tarballPath)
-
-		tarballBytes, _ := os.ReadFile(tarballPath)
-		hash := sha256.Sum256(tarballBytes)
-		checksum := fmt.Sprintf("sha256:%x", hash)
-
-		files := &registryFiles{}
-		server := startTestServer(t, files, tarballPath)
-		defer server.Close()
-
-		files.index = buildIndex()
-		files.goFile = buildGoFile(server.URL, checksum, len(tarballBytes))
-		files.cmakeFile = buildCmakeFileWithLinkBin(server.URL, checksum, len(tarballBytes), "CMake.app/Contents/bin")
+		cmakeFile := cmakeTestFile(registry.Artifact{LinkBinFrom: "CMake.app/Contents/bin"})
+		cmakeFile.Tarball = registrytest.CompressGzip(t, tarData)
+		server := registrytest.NewServer(t, "2", cmakeFile)
 
 		tmpDir := t.TempDir()
 		paths := env.NewPathsWithRoot(filepath.Join(tmpDir, "compendium"))
@@ -268,7 +228,7 @@ func TestDownloadVerifyLinkBinFrom(t *testing.T) {
 			{Name: "cmake", Version: "3.28.1", Kind: "tools", Platform: runtime.GOOS, Arch: runtime.GOARCH},
 		}
 
-		err := DownloadVerify(items, paths, newClientForTest(t, server.URL))
+		err := DownloadVerify(items, paths, newClientForTest(t, server))
 		if err == nil {
 			t.Fatal("expected error when link_bin_from target is missing, got nil")
 		}
@@ -277,25 +237,13 @@ func TestDownloadVerifyLinkBinFrom(t *testing.T) {
 	t.Run("errors when bin already exists in tarball", func(t *testing.T) {
 		// Tarball has BOTH a top-level bin/ and the app-bundle bin path —
 		// a manifest authoring bug we want to surface loudly.
-		tarData := createTarFromFiles(t, []tarFile{
-			{name: "bin/cmake", content: []byte("loose binary"), mode: 0755},
-			{name: "CMake.app/Contents/bin/cmake", content: []byte("real binary"), mode: 0755},
+		tarData := registrytest.CreateTarFromFiles(t, []registrytest.TarFile{
+			{Name: "bin/cmake", Content: []byte("loose binary"), Mode: 0o755},
+			{Name: "CMake.app/Contents/bin/cmake", Content: []byte("real binary"), Mode: 0o755},
 		})
-		setupDir := t.TempDir()
-		tarballPath := filepath.Join(setupDir, "test.tar.gz")
-		compressGzip(t, tarData, tarballPath)
-
-		tarballBytes, _ := os.ReadFile(tarballPath)
-		hash := sha256.Sum256(tarballBytes)
-		checksum := fmt.Sprintf("sha256:%x", hash)
-
-		files := &registryFiles{}
-		server := startTestServer(t, files, tarballPath)
-		defer server.Close()
-
-		files.index = buildIndex()
-		files.goFile = buildGoFile(server.URL, checksum, len(tarballBytes))
-		files.cmakeFile = buildCmakeFileWithLinkBin(server.URL, checksum, len(tarballBytes), "CMake.app/Contents/bin")
+		cmakeFile := cmakeTestFile(registry.Artifact{LinkBinFrom: "CMake.app/Contents/bin"})
+		cmakeFile.Tarball = registrytest.CompressGzip(t, tarData)
+		server := registrytest.NewServer(t, "2", cmakeFile)
 
 		tmpDir := t.TempDir()
 		paths := env.NewPathsWithRoot(filepath.Join(tmpDir, "compendium"))
@@ -305,7 +253,7 @@ func TestDownloadVerifyLinkBinFrom(t *testing.T) {
 			{Name: "cmake", Version: "3.28.1", Kind: "tools", Platform: runtime.GOOS, Arch: runtime.GOARCH},
 		}
 
-		err := DownloadVerify(items, paths, newClientForTest(t, server.URL))
+		err := DownloadVerify(items, paths, newClientForTest(t, server))
 		if err == nil {
 			t.Fatal("expected error when bin/ already exists, got nil")
 		}

@@ -4,50 +4,71 @@
 package installer
 
 import (
-	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/ileanmjr88/compendium/internal/config"
 	"github.com/ileanmjr88/compendium/internal/registry"
+	"github.com/ileanmjr88/compendium/internal/registry/registrytest"
 )
 
 // ---------- fixtures ----------
-
-const validateIndexJSON = `{
-	"version": "2",
-	"updated_at": "2026-04-11",
-	"languages": {
-		"clang":  {"latest":"22.1.3","versions":1,"file":"languages/clang.json"},
-		"python": {"latest":"3.11.4","versions":1,"file":"languages/python.json"},
-		"gcc":    {"latest":"13.2.0","versions":1,"file":"languages/gcc.json"}
+var clangTestFile = registrytest.TestFile{
+	Name:       "clang",
+	Kind:       registrytest.LanguagesFile,
+	IndexEntry: registry.IndexEntry{Latest: "22.1.3"},
+	File: registry.ToolFile{
+		"22.1.3": {
+			Depends: map[string]string{"python": "3.11"},
+			Platforms: registry.PlatformMap{
+				"linux":  {"amd64": {}},
+				"darwin": {"arm64": {}},
+			},
+		},
 	},
-	"tools": {}
-}`
+}
 
-// clang declares depends on python 3.11
-const clangDependsJSON = `{
-	"22.1.3": {
-		"depends": {"python": "3.11"},
-		"linux":  {"amd64": {"url":"u","checksum":"c","size":1,"strip":1}},
-		"darwin": {"arm64": {"url":"u","checksum":"c","size":1,"strip":1}}
-	}
-}`
+var pythonTestFile = registrytest.TestFile{
+	Name:       "python",
+	Kind:       registrytest.LanguagesFile,
+	IndexEntry: registry.IndexEntry{Latest: "3.11.4"},
+	File: registry.ToolFile{
+		"3.11": {
+			Platforms: registry.PlatformMap{
+				"linux": {"amd64": {}},
+			},
+		},
+		"3.11.4": {
+			Platforms: registry.PlatformMap{
+				"linux": {"amd64": {}},
+			},
+		},
+		"3.10": {
+			Platforms: registry.PlatformMap{
+				"linux": {"amd64": {}},
+			},
+		},
+		"3.110": {
+			Platforms: registry.PlatformMap{
+				"linux": {"amd64": {}},
+			},
+		},
+	},
+}
 
-const pythonNoDepsJSON = `{
-	"3.11":   {"linux": {"amd64": {"url":"u","checksum":"c","size":1,"strip":1}}},
-	"3.11.4": {"linux": {"amd64": {"url":"u","checksum":"c","size":1,"strip":1}}},
-	"3.10":   {"linux": {"amd64": {"url":"u","checksum":"c","size":1,"strip":1}}},
-	"3.110":  {"linux": {"amd64": {"url":"u","checksum":"c","size":1,"strip":1}}}
-}`
-
-const gccNoDepsJSON = `{
-	"13.2.0": {
-		"linux":  {"amd64": {"url":"u","checksum":"c","size":1,"strip":1}},
-		"darwin": {"arm64": {"url":"u","checksum":"c","size":1,"strip":1}}
-	}
-}`
+var gccTestFile = registrytest.TestFile{
+	Name:       "gcc",
+	Kind:       registrytest.LanguagesFile,
+	IndexEntry: registry.IndexEntry{Latest: "13.2.0"},
+	File: registry.ToolFile{
+		"13.2.0": {
+			Platforms: registry.PlatformMap{
+				"linux":  {"amd64": {}},
+				"darwin": {"arm64": {}},
+			},
+		},
+	},
+}
 
 // newValidateClient returns a *registry.Client pointed at a test server that
 // serves the index plus per-tool files for clang/python/gcc. Clang declares
@@ -55,23 +76,9 @@ const gccNoDepsJSON = `{
 func newValidateClient(t *testing.T) *registry.Client {
 	t.Helper()
 
-	mux := http.NewServeMux()
-	mux.HandleFunc("/index.json", func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(validateIndexJSON))
-	})
-	mux.HandleFunc("/languages/clang.json", func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(clangDependsJSON))
-	})
-	mux.HandleFunc("/languages/python.json", func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(pythonNoDepsJSON))
-	})
-	mux.HandleFunc("/languages/gcc.json", func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(gccNoDepsJSON))
-	})
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
+	srv := registrytest.NewServer(t, "2", clangTestFile, pythonTestFile, gccTestFile)
 
-	c, err := registry.NewClient(server.URL + "/index.json")
+	c, err := registry.NewClient(srv)
 	if err != nil {
 		t.Fatalf("registry.NewClient: %v", err)
 	}

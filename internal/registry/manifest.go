@@ -1,11 +1,12 @@
 // Copyright 2026 Ilean Monterrubio Jr
 // SPDX-License-Identifier: Apache-2.0
 
+// Package registry fetches and resolves language and tool manifests.
 package registry
 
 import "encoding/json"
 
-// The entire index.json
+// Index represents the top-level registry index.json manifest.
 type Index struct {
 	Version   string                `json:"version"`
 	UpdatedAt string                `json:"updated_at"`
@@ -36,6 +37,17 @@ type Artifact struct {
 	Size        int64  `json:"size"`
 	Strip       int    `json:"strip"`
 	LinkBinFrom string `json:"link_bin_from,omitempty"`
+}
+
+func (v VersionEntry) MarshalJSON() ([]byte, error) {
+	flat := map[string]any{}
+	for k, val := range v.Platforms {
+		flat[k] = val
+	}
+	if len(v.Depends) > 0 {
+		flat["depends"] = v.Depends
+	}
+	return json.Marshal(flat)
 }
 
 func (v *VersionEntry) UnmarshalJSON(data []byte) error {
