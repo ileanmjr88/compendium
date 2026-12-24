@@ -104,8 +104,17 @@ var testLangGoFile = registrytest.TestFile{
 	Kind:       registrytest.LanguagesFile,
 	IndexEntry: registry.IndexEntry{Latest: "1.22.0"},
 	File: registry.ToolFile{
-		"1.21.0": {},
-		"1.22.0": {},
+		"1.21.0": {
+			Platforms: registry.PlatformMap{
+				"linux": {"amd64": {}},
+			},
+		},
+		"1.22.0": {
+			Platforms: registry.PlatformMap{
+				"linux":  {"amd64": {}},
+				"darwin": {"arm64": {}},
+			},
+		},
 	},
 }
 
@@ -114,7 +123,12 @@ var testToolCmakeFile = registrytest.TestFile{
 	Kind:       registrytest.ToolFile,
 	IndexEntry: registry.IndexEntry{Latest: "3.28.0"},
 	File: registry.ToolFile{
-		"3.28.0": {},
+		"3.28.0": {
+			Platforms: registry.PlatformMap{
+				"linux":  {"amd64": {}},
+				"darwin": {"arm64": {}},
+			},
+		},
 	},
 }
 

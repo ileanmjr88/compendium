@@ -5,11 +5,20 @@ package cli
 
 import (
 	"bytes"
+	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/ileanmjr88/compendium/internal/buildinfo"
+	"github.com/ileanmjr88/compendium/internal/config"
+	"github.com/ileanmjr88/compendium/internal/lockfile"
+	"github.com/ileanmjr88/compendium/internal/pkglock"
+	"github.com/ileanmjr88/compendium/internal/registry"
+	"github.com/ileanmjr88/compendium/internal/registry/registrytest"
 )
 
 // TestInstallCmdEarlyExits covers the paths that fail before install touches
@@ -159,6 +168,477 @@ func TestReadVenvVersion(t *testing.T) {
 		_, err := readVenvVersion(filepath.Join(dir, "nope.cfg"))
 		if !os.IsNotExist(err) {
 			t.Errorf("expected a not-exist error, got %v", err)
+		}
+	})
+}
+
+var testLangGCCFile = registrytest.TestFile{
+	Name:       "gcc",
+	Kind:       registrytest.LanguagesFile,
+	IndexEntry: registry.IndexEntry{Latest: "12.2.1"},
+	File: registry.ToolFile{
+		"12.2.1": {
+			Platforms: registry.PlatformMap{
+				"linux":  {"amd64": {}},
+				"darwin": {"arm64": {}},
+			},
+		},
+	},
+}
+
+func TestBuildResolved(t *testing.T) {
+	serverURL := registrytest.NewServer(t, "2", testLangGCCFile, testLangGoFile, testToolCmakeFile)
+	client, err := registry.NewClient(serverURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	registryCases := []struct {
+		name          string
+		change        lockfile.Change
+		wantName      string
+		wantSpec      string
+		wantVersion   string
+		wantURLSuffix string
+	}{
+		{
+			name: "language Added",
+			change: lockfile.Change{
+				Name:    "go",
+				Section: lockfile.SectionLanguage,
+				Kind:    lockfile.Added,
+				NewSpec: "1.22.0",
+			},
+			wantName:      "go",
+			wantSpec:      "1.22.0",
+			wantVersion:   "1.22.0",
+			wantURLSuffix: "/languages/go.tar.gz",
+		},
+		{
+			name: "compiler-ref spec",
+			change: lockfile.Change{
+				Name:    "c",
+				Section: lockfile.SectionLanguage,
+				Kind:    lockfile.Added,
+				NewSpec: "gcc@12.2.1",
+			},
+			wantName:      "c",
+			wantSpec:      "gcc@12.2.1",
+			wantVersion:   "12.2.1",
+			wantURLSuffix: "/languages/gcc.tar.gz",
+		},
+		{
+			name: "tool Added",
+			change: lockfile.Change{
+				Name:    "cmake",
+				Section: lockfile.SectionTool,
+				Kind:    lockfile.Added,
+				NewSpec: "3.28.0",
+			},
+			wantName:      "cmake",
+			wantSpec:      "3.28.0",
+			wantVersion:   "3.28.0",
+			wantURLSuffix: "/tools/cmake.tar.gz",
+		},
+	}
+
+	for _, tc := range registryCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var w bytes.Buffer
+			resolved, err := buildResolved(&w, []lockfile.Change{tc.change}, client, nil, []string{"linux-amd64"}, false)
+			if err != nil {
+				t.Fatalf("buildResolved(%s): %v", tc.name, err)
+			}
+
+			entries := resolved.Languages
+			if tc.change.Section == lockfile.SectionTool {
+				entries = resolved.Tools
+			}
+			entry, ok := entries[tc.wantName]
+			if !ok {
+				t.Fatalf("missing %q entry in %v section", tc.wantName, tc.change.Section)
+			}
+			if entry.Name != tc.wantName {
+				t.Errorf("Name = %q, want %q", entry.Name, tc.wantName)
+			}
+			if entry.Spec != tc.wantSpec {
+				t.Errorf("Spec = %q, want %q", entry.Spec, tc.wantSpec)
+			}
+			if entry.Version != tc.wantVersion {
+				t.Errorf("Version = %q, want %q", entry.Version, tc.wantVersion)
+			}
+			if entry.Source != lockfile.SourceRegistry {
+				t.Errorf("Source = %q, want %q", entry.Source, lockfile.SourceRegistry)
+			}
+			if len(entry.Artifacts) != 1 {
+				t.Fatalf("len(Artifacts) = %d, want 1", len(entry.Artifacts))
+			}
+			art := entry.Artifacts[0]
+			if art.Platform != "linux" {
+				t.Errorf("Platform = %q, want %q", art.Platform, "linux")
+			}
+			if art.Arch != "amd64" {
+				t.Errorf("Arch = %q, want %q", art.Arch, "amd64")
+			}
+			if !strings.HasSuffix(art.URL, tc.wantURLSuffix) {
+				t.Errorf("URL = %q, want suffix %q", art.URL, tc.wantURLSuffix)
+			}
+			if art.Checksum == "" {
+				t.Errorf("Checksum is empty, want non-empty sha256")
+			}
+			if w.Len() != 0 {
+				t.Errorf("unexpected warning output: %q", w.String())
+			}
+		})
+	}
+
+	t.Run("Removed change skipped", func(t *testing.T) {
+		// Use a name not present in the fake registry so any accidental
+		// lookup fails the test instead of silently succeeding.
+		var w bytes.Buffer
+		changes := []lockfile.Change{
+			{
+				Name:    "not-in-registry",
+				Section: lockfile.SectionLanguage,
+				Kind:    lockfile.Removed,
+				OldSpec: "1.0.0",
+			},
+		}
+		resolved, err := buildResolved(&w, changes, client, nil, []string{"linux-amd64"}, false)
+		if err != nil {
+			t.Fatalf("buildResolved(Removed): %v", err)
+		}
+		if len(resolved.Languages) != 0 || len(resolved.Tools) != 0 || len(resolved.Packages) != 0 {
+			t.Errorf("expected empty resolved maps, got languages=%d tools=%d packages=%d",
+				len(resolved.Languages), len(resolved.Tools), len(resolved.Packages))
+		}
+	})
+
+	t.Run("package section records EcoLockRef without registry lookup", func(t *testing.T) {
+		var w bytes.Buffer
+		changes := []lockfile.Change{
+			{
+				Name:    "npm",
+				Section: lockfile.SectionPackage,
+				Kind:    lockfile.Added,
+				NewSpec: "package-lock.json",
+			},
+		}
+		pkgs := map[string]pkglock.Result{
+			"npm": {
+				Digest: "sha256:abc123",
+				Covers: []string{"package-lock.json"},
+			},
+		}
+		resolved, err := buildResolved(&w, changes, client, pkgs, []string{"linux-amd64"}, false)
+		if err != nil {
+			t.Fatalf("buildResolved(SectionPackage): %v", err)
+		}
+		ref, ok := resolved.Packages["npm"]
+		if !ok {
+			t.Fatalf("missing npm entry in resolved.Packages")
+		}
+		if ref.Ecosystem != "npm" {
+			t.Errorf("Ecosystem = %q, want %q", ref.Ecosystem, "npm")
+		}
+		if ref.Path != "package-lock.json" {
+			t.Errorf("Path = %q, want %q", ref.Path, "package-lock.json")
+		}
+		if ref.Digest != "sha256:abc123" {
+			t.Errorf("Digest = %q, want %q", ref.Digest, "sha256:abc123")
+		}
+		if !slices.Equal(ref.Covers, []string{"package-lock.json"}) {
+			t.Errorf("Covers = %v, want [package-lock.json]", ref.Covers)
+		}
+		if len(resolved.Languages) != 0 || len(resolved.Tools) != 0 {
+			t.Errorf("expected no language/tool entries, got languages=%d tools=%d",
+				len(resolved.Languages), len(resolved.Tools))
+		}
+	})
+
+	t.Run("lookup miss returns error", func(t *testing.T) {
+		var w bytes.Buffer
+		changes := []lockfile.Change{
+			{
+				Name:    "rust",
+				Section: lockfile.SectionLanguage,
+				Kind:    lockfile.Added,
+				NewSpec: "1.80.0",
+			},
+		}
+		_, err := buildResolved(&w, changes, client, nil, []string{"linux-amd64"}, false)
+		if err == nil {
+			t.Fatal("expected error for unknown language, got nil")
+		}
+		if !strings.Contains(err.Error(), `looking up languages "rust"`) {
+			t.Errorf("error = %q, want it to mention looking up languages \"rust\"", err)
+		}
+	})
+
+	t.Run("missing platform fails when allowPartial is false", func(t *testing.T) {
+		// go 1.21.0 in testLangGoFile only has linux/amd64, not darwin/arm64.
+		var w bytes.Buffer
+		changes := []lockfile.Change{
+			{
+				Name:    "go",
+				Section: lockfile.SectionLanguage,
+				Kind:    lockfile.Added,
+				NewSpec: "1.21.0",
+			},
+		}
+		_, err := buildResolved(&w, changes, client, nil, []string{"linux-amd64", "darwin-arm64"}, false)
+		if err == nil {
+			t.Fatal("expected error when platform is missing and allowPartial is false, got nil")
+		}
+		if !strings.Contains(err.Error(), "darwin-arm64") {
+			t.Errorf("error = %q, want it to name missing platform darwin-arm64", err)
+		}
+		if !strings.Contains(err.Error(), "--allow-partial") {
+			t.Errorf("error = %q, want hint mentioning --allow-partial", err)
+		}
+		if !strings.Contains(w.String(), "no artifact for darwin-arm64") {
+			t.Errorf("warning = %q, want it to mention no artifact for darwin-arm64", w.String())
+		}
+	})
+
+	t.Run("missing platform warns and continues when allowPartial is true", func(t *testing.T) {
+		var w bytes.Buffer
+		changes := []lockfile.Change{
+			{
+				Name:    "go",
+				Section: lockfile.SectionLanguage,
+				Kind:    lockfile.Added,
+				NewSpec: "1.21.0",
+			},
+		}
+		resolved, err := buildResolved(&w, changes, client, nil, []string{"linux-amd64", "darwin-arm64"}, true)
+		if err != nil {
+			t.Fatalf("buildResolved(allowPartial=true): %v", err)
+		}
+		if !strings.Contains(w.String(), "no artifact for darwin-arm64") {
+			t.Errorf("warning = %q, want it to mention no artifact for darwin-arm64", w.String())
+		}
+		entry, ok := resolved.Languages["go"]
+		if !ok {
+			t.Fatalf("missing go entry in resolved.Languages")
+		}
+		if len(entry.Artifacts) != 1 {
+			t.Fatalf("len(Artifacts) = %d, want 1", len(entry.Artifacts))
+		}
+		if entry.Artifacts[0].Platform != "linux" || entry.Artifacts[0].Arch != "amd64" {
+			t.Errorf("artifact = %s/%s, want linux/amd64", entry.Artifacts[0].Platform, entry.Artifacts[0].Arch)
+		}
+	})
+}
+
+func TestResolvePlatform(t *testing.T) {
+	serverURL := registrytest.NewServer(t, "2", testLangGCCFile, testLangGoFile, testToolCmakeFile)
+	client, err := registry.NewClient(serverURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	registryCases := []struct {
+		name         string
+		kind         string
+		tool         string
+		version      string
+		platforms    []string
+		wantResolved []string
+		wantSkipped  []string
+		wantErr      string
+	}{
+		{
+			name:         "all platforms resolve",
+			kind:         "languages",
+			tool:         "go",
+			version:      "1.22.0",
+			platforms:    []string{"linux-amd64", "darwin-arm64"},
+			wantResolved: []string{"linux-amd64", "darwin-arm64"},
+		},
+		{
+			name:         "missing platform or arch",
+			kind:         "languages",
+			tool:         "go",
+			version:      "1.21.0",
+			platforms:    []string{"linux-amd64", "darwin-arm64", "linux-arm64"},
+			wantResolved: []string{"linux-amd64"},
+			wantSkipped:  []string{"darwin-arm64", "linux-arm64"},
+		},
+		{
+			name:      "other lookup error fails hard",
+			kind:      "languages",
+			tool:      "go",
+			version:   "9.9.9",
+			platforms: []string{"linux-amd64", "darwin-arm64"},
+			wantErr:   "unknown version",
+		},
+		{
+			name:      "malformed platform string",
+			kind:      "languages",
+			tool:      "go",
+			version:   "1.22.0",
+			platforms: []string{"linuxamd64"},
+			wantErr:   "malformed entry",
+		},
+	}
+	for _, tc := range registryCases {
+		t.Run(tc.name, func(t *testing.T) {
+			arts, skipped, err := resolvePlatform(client, tc.kind, tc.tool, tc.version, tc.platforms)
+			if tc.wantErr != "" {
+				if err == nil {
+					t.Fatalf("expected error containing %q, got nil", tc.wantErr)
+				}
+				if !strings.Contains(err.Error(), tc.wantErr) {
+					t.Errorf("error = %q, want it to contain %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			gotResolved := make([]string, len(arts))
+			for i, a := range arts {
+				gotResolved[i] = a.Platform + "-" + a.Arch
+			}
+			if !slices.Equal(gotResolved, tc.wantResolved) {
+				t.Errorf("resolved = %v, want %v", gotResolved, tc.wantResolved)
+			}
+			if !slices.Equal(skipped, tc.wantSkipped) {
+				t.Errorf("skipped = %v, want %v", skipped, tc.wantSkipped)
+			}
+		})
+	}
+}
+
+func TestBuildMeta(t *testing.T) {
+	serverURL := registrytest.NewServer(t, "2")
+	client, err := registry.NewClient(serverURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Config{Compendium: config.Compendium{Name: "my-test-app"}}
+
+	got := buildMeta(cfg, client)
+
+	if got.Schema != lockfile.CurrentSchema {
+		t.Errorf("Schema = %d, want %d", got.Schema, lockfile.CurrentSchema)
+	}
+	if got.Project != "my-test-app" {
+		t.Errorf("Project = %q, want %q", got.Project, "my-test-app")
+	}
+	if got.CompendiumVersion != buildinfo.Version {
+		t.Errorf("CompendiumVersion = %q, want %q", got.CompendiumVersion, buildinfo.Version)
+	}
+	wantPlatforms := []string{runtime.GOOS + "-" + runtime.GOARCH}
+	if !slices.Equal(got.Platforms, wantPlatforms) {
+		t.Errorf("Platforms = %v, want %v", got.Platforms, wantPlatforms)
+	}
+	if got.Registry.Source != lockfile.SourceRegistry {
+		t.Errorf("Registry.Source = %q, want %q", got.Registry.Source, lockfile.SourceRegistry)
+	}
+	if got.Registry.IndexVersion != "2" {
+		t.Errorf("Registry.IndexVersion = %q, want %q", got.Registry.IndexVersion, "2")
+	}
+}
+
+func TestPkgDigests(t *testing.T) {
+	tests := []struct {
+		name string
+		in   map[string]pkglock.Result
+		want map[string]string
+	}{
+		{
+			name: "nil map",
+			in:   nil,
+			want: map[string]string{},
+		},
+		{
+			name: "empty map",
+			in:   map[string]pkglock.Result{},
+			want: map[string]string{},
+		},
+		{
+			name: "keeps digests and drops covers",
+			in: map[string]pkglock.Result{
+				"npm": {Digest: "sha256:aaa", Covers: []string{"package-lock.json"}},
+				"uv":  {Digest: "sha256:bbb", Covers: []string{"uv.lock"}},
+			},
+			want: map[string]string{
+				"npm": "sha256:aaa",
+				"uv":  "sha256:bbb",
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := pkgDigests(tc.in)
+			if got == nil {
+				t.Fatal("pkgDigests returned nil map, want non-nil map")
+			}
+			if !maps.Equal(got, tc.want) {
+				t.Errorf("pkgDigests() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestResolvePackages(t *testing.T) {
+	t.Run("empty packages", func(t *testing.T) {
+		got, err := resolvePackages(t.TempDir(), nil)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(got) != 0 {
+			t.Errorf("len(got) = %d, want 0", len(got))
+		}
+	})
+
+	t.Run("resolves existing lockfiles", func(t *testing.T) {
+		dir := t.TempDir()
+		writeFile(t, filepath.Join(dir, "package-lock.json"), `{"lockfileVersion": 3}`)
+		writeFile(t, filepath.Join(dir, "uv.lock"), "version = 1\n")
+
+		got, err := resolvePackages(dir, config.Packages{
+			"npm": "package-lock.json",
+			"uv":  "uv.lock",
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(got) != 2 {
+			t.Fatalf("len(got) = %d, want 2", len(got))
+		}
+		for eco, wantFile := range map[string]string{"npm": "package-lock.json", "uv": "uv.lock"} {
+			r, ok := got[eco]
+			if !ok {
+				t.Fatalf("missing %q in result", eco)
+			}
+			if !strings.HasPrefix(r.Digest, "sha256:") {
+				t.Errorf("%s digest = %q, want sha256: prefix", eco, r.Digest)
+			}
+			if !slices.Equal(r.Covers, []string{wantFile}) {
+				t.Errorf("%s covers = %v, want [%s]", eco, r.Covers, wantFile)
+			}
+		}
+	})
+
+	t.Run("joins errors across missing lockfiles", func(t *testing.T) {
+		dir := t.TempDir()
+		got, err := resolvePackages(dir, config.Packages{
+			"npm": "package-lock.json",
+			"uv":  "uv.lock",
+		})
+		if err == nil {
+			t.Fatal("expected error for missing lockfiles, got nil")
+		}
+		if !strings.Contains(err.Error(), `"npm"`) || !strings.Contains(err.Error(), `"uv"`) {
+			t.Errorf("error = %q, want it to report both missing ecosystems", err)
+		}
+		if len(got) != 0 {
+			t.Errorf("len(got) = %d, want 0", len(got))
 		}
 	})
 }

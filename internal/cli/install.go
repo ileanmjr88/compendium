@@ -307,7 +307,8 @@ func buildResolved(w io.Writer, changes []lockfile.Change, client *registry.Clie
 					"%s %q version %s has no build for %s\n"+
 						"  compendium.lock already covers that platform, so a teammate there could not install it\n"+
 						"  hint: choose a version the registry builds for every platform, or pass --allow-partial",
-					kind, c.Name, version, strings.Join(skipped, ", "))
+					kind, c.Name, version, strings.Join(skipped, ", "),
+				)
 			}
 
 			entry := lockfile.Entry{
