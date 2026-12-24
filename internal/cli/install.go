@@ -409,7 +409,7 @@ func buildMeta(cfg config.Config, client *registry.Client) lockfile.Meta {
 		CompendiumVersion: buildinfo.Version,
 		Platforms:         []string{platform},
 		Registry: lockfile.RegistryMeta{
-			Source:       lockfile.SourceRegistry,
+			Source:       cfg.Registry.Source,
 			IndexVersion: client.IndexVersion(),
 		},
 	}

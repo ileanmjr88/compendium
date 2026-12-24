@@ -518,7 +518,10 @@ func TestBuildMeta(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg := config.Config{Compendium: config.Compendium{Name: "my-test-app"}}
+	cfg := config.Config{
+		Compendium: config.Compendium{Name: "my-test-app"},
+		Registry:   config.Registry{Source: "public"},
+	}
 
 	got := buildMeta(cfg, client)
 
@@ -535,8 +538,8 @@ func TestBuildMeta(t *testing.T) {
 	if !slices.Equal(got.Platforms, wantPlatforms) {
 		t.Errorf("Platforms = %v, want %v", got.Platforms, wantPlatforms)
 	}
-	if got.Registry.Source != lockfile.SourceRegistry {
-		t.Errorf("Registry.Source = %q, want %q", got.Registry.Source, lockfile.SourceRegistry)
+	if got.Registry.Source != "public" {
+		t.Errorf("Registry.Source = %q, want public", got.Registry.Source)
 	}
 	if got.Registry.IndexVersion != "2" {
 		t.Errorf("Registry.IndexVersion = %q, want %q", got.Registry.IndexVersion, "2")
