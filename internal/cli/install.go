@@ -256,11 +256,11 @@ func readVenvVersion(cfgPath string) (string, error) {
 	return "", fmt.Errorf("version not found in %s", cfgPath)
 }
 
-// buildResolved looks up the registry artifact for every Added/SpecChanged
-// change and converts it into a lockfile.Entry, grouped by section so
-// (*Lockfile).Apply can upsert each into the right slice. Removed changes need
-// no lookup. MVP records only the current platform's artifact; cross-platform
-// population is a follow-up.
+// buildResolved looks up registry artifacts for each non-Removed change and
+// converts them into lockfile entries grouped by section so (*Lockfile).Apply
+// can upsert each into the right slice. Added and SpecChanged resolve every
+// platform in platforms; PlatformMissing resolves only the current platform so
+// already-locked platforms keep their pinned URLs and checksums.
 func buildResolved(w io.Writer, changes []lockfile.Change, client *registry.Client, pkgs map[string]pkglock.Result, platforms []string, allowPartial bool) (lockfile.Resolved, error) {
 	res := lockfile.Resolved{
 		Languages: map[string]lockfile.Entry{},
@@ -271,6 +271,11 @@ func buildResolved(w io.Writer, changes []lockfile.Change, client *registry.Clie
 	for _, c := range changes {
 		if c.Kind == lockfile.Removed {
 			continue // nothing to resolve for a removal
+		}
+
+		localPlats := platforms
+		if c.Kind == lockfile.PlatformMissing {
+			localPlats = []string{runtime.GOOS + "-" + runtime.GOARCH}
 		}
 
 		switch c.Section {
@@ -289,7 +294,7 @@ func buildResolved(w io.Writer, changes []lockfile.Change, client *registry.Clie
 				kind = "tools"
 			}
 
-			arts, skipped, err := resolvePlatform(client, kind, name, version, platforms)
+			arts, skipped, err := resolvePlatform(client, kind, name, version, localPlats)
 			if err != nil {
 				return res, fmt.Errorf("looking up %s %q: %w", kind, c.Name, err)
 			}
