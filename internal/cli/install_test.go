@@ -429,6 +429,114 @@ func TestBuildResolved(t *testing.T) {
 			t.Errorf("artifact = %s/%s, want linux/amd64", entry.Artifacts[0].Platform, entry.Artifacts[0].Arch)
 		}
 	})
+
+	t.Run("PlatformMissing resolves only current platform and preserves others", func(t *testing.T) {
+		otherPlatform, otherArch := "linux", "amd64"
+		if runtime.GOOS == "linux" && runtime.GOARCH == "amd64" {
+			otherPlatform, otherArch = "darwin", "arm64"
+		}
+		currentPlat := runtime.GOOS + "-" + runtime.GOARCH
+		otherPlat := otherPlatform + "-" + otherArch
+
+		var w bytes.Buffer
+		changes := []lockfile.Change{
+			{
+				Name:    "go",
+				Section: lockfile.SectionLanguage,
+				Kind:    lockfile.PlatformMissing,
+				NewSpec: "1.22.0",
+			},
+		}
+
+		resolved, err := buildResolved(&w, changes, client, nil, []string{otherPlat, currentPlat}, false)
+		if err != nil {
+			t.Fatalf("buildResolved(PlatformMissing): %v", err)
+		}
+		if w.Len() != 0 {
+			t.Errorf("unexpected warning output: %q", w.String())
+		}
+
+		entry, ok := resolved.Languages["go"]
+		if !ok {
+			t.Fatalf("missing go entry in resolved.Languages")
+		}
+		if len(entry.Artifacts) != 1 {
+			t.Fatalf("len(Artifacts) = %d, want 1", len(entry.Artifacts))
+		}
+		if entry.Artifacts[0].Platform != runtime.GOOS || entry.Artifacts[0].Arch != runtime.GOARCH {
+			t.Errorf("artifact = %s/%s, want %s/%s",
+				entry.Artifacts[0].Platform, entry.Artifacts[0].Arch, runtime.GOOS, runtime.GOARCH)
+		}
+
+		// Applying the resolved change must keep the previously pinned
+		// platform's URL and checksum untouched while appending the new one.
+		pinnedOther := lockfile.Artifact{
+			Platform: otherPlatform,
+			Arch:     otherArch,
+			URL:      "https://pinned.example/go.tar.gz",
+			Checksum: "sha256:pinned",
+			Size:     123,
+		}
+		lock := &lockfile.Lockfile{
+			Meta: lockfile.Meta{Platforms: []string{otherPlat}},
+			Languages: []lockfile.Entry{
+				{
+					Name:      "go",
+					Spec:      "1.22.0",
+					Version:   "1.22.0",
+					Source:    lockfile.SourceRegistry,
+					Artifacts: []lockfile.Artifact{pinnedOther},
+				},
+			},
+		}
+		lock.Apply(changes, resolved)
+
+		gotArts := lock.Languages[0].Artifacts
+		if len(gotArts) != 2 {
+			t.Fatalf("after Apply len(Artifacts) = %d, want 2", len(gotArts))
+		}
+		if gotArts[0] != pinnedOther {
+			t.Errorf("existing platform artifact was overwritten:\n got %+v\nwant %+v", gotArts[0], pinnedOther)
+		}
+		if gotArts[1].Platform != runtime.GOOS || gotArts[1].Arch != runtime.GOARCH {
+			t.Errorf("added artifact = %s/%s, want %s/%s",
+				gotArts[1].Platform, gotArts[1].Arch, runtime.GOOS, runtime.GOARCH)
+		}
+	})
+
+	t.Run("SpecChanged resolves all platforms in union", func(t *testing.T) {
+		var w bytes.Buffer
+		changes := []lockfile.Change{
+			{
+				Name:    "go",
+				Section: lockfile.SectionLanguage,
+				Kind:    lockfile.SpecChanged,
+				OldSpec: "1.21.0",
+				NewSpec: "1.22.0",
+			},
+		}
+
+		resolved, err := buildResolved(&w, changes, client, nil, []string{"linux-amd64", "darwin-arm64"}, false)
+		if err != nil {
+			t.Fatalf("buildResolved(SpecChanged): %v", err)
+		}
+		if w.Len() != 0 {
+			t.Errorf("unexpected warning output: %q", w.String())
+		}
+
+		entry, ok := resolved.Languages["go"]
+		if !ok {
+			t.Fatalf("missing go entry in resolved.Languages")
+		}
+		gotPlats := make([]string, len(entry.Artifacts))
+		for i, a := range entry.Artifacts {
+			gotPlats[i] = a.Platform + "-" + a.Arch
+		}
+		wantPlats := []string{"linux-amd64", "darwin-arm64"}
+		if !slices.Equal(gotPlats, wantPlats) {
+			t.Errorf("resolved platforms = %v, want %v", gotPlats, wantPlats)
+		}
+	})
 }
 
 func TestResolvePlatform(t *testing.T) {
