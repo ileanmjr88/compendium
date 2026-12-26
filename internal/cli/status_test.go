@@ -191,6 +191,72 @@ func TestStatusCmd(t *testing.T) {
 	}
 }
 
+func TestStatusCmdCAndCppInSync(t *testing.T) {
+	project := t.TempDir()
+	home := t.TempDir()
+	t.Chdir(project)
+	t.Setenv("HOME", home)
+
+	toml := `[compendium]
+name = "status-test"
+version = "0.1.0"
+min_compendium = "0.1.0"
+
+[registry]
+source = "public"
+
+[languages]
+c = "gcc@12.2.1"
+cpp = "gcc@12.2.1"
+`
+	writeFile(t, "compendium.toml", toml)
+
+	lock := &lockfile.Lockfile{
+		Meta: lockfile.Meta{
+			Schema:    lockfile.CurrentSchema,
+			Project:   "status-test",
+			Platforms: []string{runtime.GOOS + "-" + runtime.GOARCH},
+		},
+		Languages: []lockfile.Entry{{
+			Name:    "c",
+			Spec:    "gcc@12.2.1",
+			Version: "12.2.1",
+			Source:  lockfile.SourceRegistry,
+			Artifacts: []lockfile.Artifact{{
+				Platform: runtime.GOOS,
+				Arch:     runtime.GOARCH,
+				URL:      "https://example.com/gcc.tar.gz",
+				Checksum: "sha256:abc123",
+				Size:     123,
+			}},
+		}},
+	}
+	if err := lockfile.Write("compendium.lock", lock); err != nil {
+		t.Fatalf("writing lockfile: %v", err)
+	}
+
+	dir := filepath.Join(home, ".local", "compendium", "languages", "gcc", "12.2.1")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("creating install dir: %v", err)
+	}
+
+	cmd := newStatusCmd()
+	var out, errOut bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&errOut)
+	cmd.SetArgs([]string{})
+
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("unexpected error: %v\nstderr:\n%s", err, errOut.String())
+	}
+	if !strings.Contains(out.String(), "environment in sync") {
+		t.Errorf("stdout missing \"environment in sync\", got:\n%s", out.String())
+	}
+	if errOut.Len() != 0 {
+		t.Errorf("expected no drift/stderr output, got:\n%s", errOut.String())
+	}
+}
+
 func writeFile(t *testing.T, name, content string) {
 	t.Helper()
 	if err := os.WriteFile(name, []byte(content), 0o644); err != nil {

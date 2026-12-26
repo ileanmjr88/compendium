@@ -5,6 +5,7 @@ package lockfile
 
 import (
 	"cmp"
+	"maps"
 	"slices"
 
 	"github.com/ileanmjr88/compendium/internal/config"
@@ -37,8 +38,14 @@ type Change struct {
 }
 
 func Diff(intent config.Config, resolved *Lockfile, digest map[string]string, platform string, arch string) []Change {
+	langs := intent.Languages
+
+	if langs["c"] != "" && langs["cpp"] != "" {
+		langs = maps.Clone(langs)
+		delete(langs, "cpp")
+	}
 	var changes []Change
-	changes = append(changes, diffSection(SectionLanguage, intent.Languages, resolved.Languages, platform, arch)...)
+	changes = append(changes, diffSection(SectionLanguage, langs, resolved.Languages, platform, arch)...)
 	changes = append(changes, diffSection(SectionTool, intent.Tools, resolved.Tools, platform, arch)...)
 	changes = append(changes, diffPackages(intent.Packages, resolved.Packages.Lockfiles, digest)...)
 
