@@ -108,6 +108,69 @@ func TestDiff(t *testing.T) {
 				{Name: "pip", Section: SectionPackage, Kind: Added, NewSpec: "r.txt"},
 			},
 		},
+		{
+			// Both c and cpp declared on a fresh lock: only c is added, cpp is skipped.
+			name:     "c and cpp together skips cpp on add",
+			platform: "linux",
+			arch:     "amd64",
+			intent: config.Config{
+				Languages: config.Languages{"c": "gcc@12.2.1", "cpp": "gcc@12.2.1"},
+			},
+			resolved: &Lockfile{},
+			want: []Change{
+				{Name: "c", Section: SectionLanguage, Kind: Added, NewSpec: "gcc@12.2.1"},
+			},
+		},
+		{
+			// Both c and cpp declared when c is already locked: no drift reported for cpp.
+			name:     "c and cpp together with c locked has no drift",
+			platform: "linux",
+			arch:     "amd64",
+			intent: config.Config{
+				Languages: config.Languages{"c": "gcc@12.2.1", "cpp": "gcc@12.2.1"},
+			},
+			resolved: &Lockfile{
+				Languages: []Entry{{
+					Name:      "c",
+					Spec:      "gcc@12.2.1",
+					Artifacts: []Artifact{{Platform: "linux", Arch: "amd64"}},
+				}},
+			},
+			want: nil,
+		},
+		{
+			// Lockfile previously had cpp; adding c alongside cpp adds c and removes stale cpp.
+			name:     "c and cpp together removes previously locked cpp",
+			platform: "linux",
+			arch:     "amd64",
+			intent: config.Config{
+				Languages: config.Languages{"c": "gcc@12.2.1", "cpp": "gcc@12.2.1"},
+			},
+			resolved: &Lockfile{
+				Languages: []Entry{{
+					Name:      "cpp",
+					Spec:      "gcc@12.2.1",
+					Artifacts: []Artifact{{Platform: "linux", Arch: "amd64"}},
+				}},
+			},
+			want: []Change{
+				{Name: "c", Section: SectionLanguage, Kind: Added, NewSpec: "gcc@12.2.1"},
+				{Name: "cpp", Section: SectionLanguage, Kind: Removed, OldSpec: "gcc@12.2.1"},
+			},
+		},
+		{
+			// cpp without c must not be skipped.
+			name:     "cpp alone is not skipped",
+			platform: "linux",
+			arch:     "amd64",
+			intent: config.Config{
+				Languages: config.Languages{"cpp": "clang@22.1.2"},
+			},
+			resolved: &Lockfile{},
+			want: []Change{
+				{Name: "cpp", Section: SectionLanguage, Kind: Added, NewSpec: "clang@22.1.2"},
+			},
+		},
 	}
 
 	for _, tt := range tests {
@@ -117,5 +180,20 @@ func TestDiff(t *testing.T) {
 				t.Errorf("Diff() = %+v, want %+v", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestDiffDoesNotMutateIntent(t *testing.T) {
+	cfg := config.Config{
+		Languages: config.Languages{
+			"c":   "gcc@12.2.1",
+			"cpp": "gcc@12.2.1",
+		},
+	}
+
+	_ = Diff(cfg, &Lockfile{}, nil, "linux", "amd64")
+
+	if got := cfg.Languages["cpp"]; got != "gcc@12.2.1" {
+		t.Errorf("Diff mutated intent.Languages[\"cpp\"] = %q, want %q", got, "gcc@12.2.1")
 	}
 }

@@ -537,6 +537,35 @@ func TestBuildResolved(t *testing.T) {
 			t.Errorf("resolved platforms = %v, want %v", gotPlats, wantPlats)
 		}
 	})
+
+	t.Run("c and cpp together resolves only c", func(t *testing.T) {
+		var w bytes.Buffer
+		cfg := config.Config{
+			Languages: config.Languages{
+				"c":   "gcc@12.2.1",
+				"cpp": "gcc@12.2.1",
+			},
+		}
+		changes := lockfile.Diff(cfg, &lockfile.Lockfile{}, nil, "linux", "amd64")
+
+		resolved, err := buildResolved(&w, changes, client, nil, []string{"linux-amd64"}, false)
+		if err != nil {
+			t.Fatalf("buildResolved(c+cpp): %v", err)
+		}
+		if len(resolved.Languages) != 1 {
+			t.Fatalf("len(resolved.Languages) = %d, want 1 (only c)", len(resolved.Languages))
+		}
+		if _, ok := resolved.Languages["cpp"]; ok {
+			t.Errorf("resolved.Languages unexpectedly contains cpp")
+		}
+		entry, ok := resolved.Languages["c"]
+		if !ok {
+			t.Fatalf("missing c entry in resolved.Languages")
+		}
+		if entry.Spec != "gcc@12.2.1" || entry.Version != "12.2.1" {
+			t.Errorf("c entry = (spec=%q, version=%q), want (gcc@12.2.1, 12.2.1)", entry.Spec, entry.Version)
+		}
+	})
 }
 
 func TestResolvePlatform(t *testing.T) {
