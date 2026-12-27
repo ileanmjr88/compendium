@@ -43,7 +43,7 @@ func newRootCmd() *cobra.Command {
 	root.AddCommand(
 		newVersionCmd(),
 		newVersionsCmd(registry.ResolveSource("public")),
-		newInstallCmd(),
+		newInstallCmd(registry.ResolveSource("public")),
 		newStatusCmd(),
 		newEnvCmd(),
 		newActivateCmd(),

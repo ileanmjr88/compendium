@@ -40,8 +40,9 @@ type installOpts struct {
 	allowPartial bool
 }
 
-// newInstallCmd returns the `compendium install` command.
-func newInstallCmd() *cobra.Command {
+// newInstallCmd returns the `compendium install` command, which resolves new
+// lockfile entries against indexURL.
+func newInstallCmd(indexURL string) *cobra.Command {
 	var opts installOpts
 
 	cmd := &cobra.Command{
@@ -90,17 +91,9 @@ func newInstallCmd() *cobra.Command {
 			}
 
 			changes := lockfile.Diff(*cfg, lock, pkgDigests(pkgs), runtime.GOOS, runtime.GOARCH)
-			if opts.frozen && len(changes) > 0 {
+			needsLockUpdate := len(changes) > 0 || !lockExisted
+			if opts.frozen && needsLockUpdate {
 				return errors.New("compendium.lock is out of date: run `compendium install` to update it")
-			}
-
-			// 3. Set up paths
-			paths, err := env.NewPaths()
-			if err != nil {
-				return fmt.Errorf("setting up paths: %w", err)
-			}
-			if err := paths.EnsureDirs(); err != nil {
-				return fmt.Errorf("creating directories: %w", err)
 			}
 
 			// Resolve project name: explicit or cwd basename
@@ -109,45 +102,21 @@ func newInstallCmd() *cobra.Command {
 				cfg.Compendium.Name = filepath.Base(dir)
 			}
 
-			// 4. Resolve install items from config
-			items := installer.Resolve(*cfg)
+			// 3. Resolve lockfile changes in memory before touching disk.
+			if needsLockUpdate {
+				items := installer.Resolve(*cfg)
 
-			indexURL := registry.ResolveSource("public")
-			ui.Fprint(out, ui.Action, "fetching index", "public")
-			client, err := registry.NewClient(indexURL)
-			if err != nil {
-				return err // NewClient already prefixes "fetching index: "
-			}
-			ui.Fprint(out, ui.Success, "index ok", "")
-
-			if err := installer.ValidateDeps(items, client, *cfg); err != nil {
-				return fmt.Errorf("dependency check: %w", err)
-			}
-
-			// 5. Filter out already installed
-			items = installer.FilterInstalled(items, paths)
-
-			// 6. Download, verify, and extract (skip if nothing to install)
-			if len(items) == 0 {
-				ui.Fprint(out, ui.Success, "languages/tools already installed", "")
-			} else {
-				if err := installer.DownloadVerify(items, paths, client); err != nil {
-					return fmt.Errorf("install failed: %w", err)
+				ui.Fprint(out, ui.Action, "fetching index", "public")
+				client, err := registry.NewClient(indexURL)
+				if err != nil {
+					return err // NewClient already prefixes "fetching index: "
 				}
-			}
+				ui.Fprint(out, ui.Success, "index ok", "")
 
-			// 7. Set up project dirs (venvs, etc.) — always runs so project-level
-			// state (venv version, go workspace) reflects the current config even
-			// when all languages/tools were already installed globally.
-			if err := ensureProjectDirs(errOut, *cfg, paths); err != nil {
-				return fmt.Errorf("creating project directories: %w", err)
-			}
+				if err := installer.ValidateDeps(items, client, *cfg); err != nil {
+					return fmt.Errorf("dependency check: %w", err)
+				}
 
-			// 8. Update the lock only when something changed. A true no-op leaves the
-			// file untouched: no rewrite, no meta drift.
-			if len(changes) == 0 && lockExisted {
-				ui.Fprint(out, ui.Success, "lockfile up to date", "")
-			} else {
 				platforms := unionPlatforms(lock.Meta.Platforms, []string{runtime.GOOS + "-" + runtime.GOARCH})
 				resolved, err := buildResolved(errOut, changes, client, pkgs, platforms, opts.allowPartial)
 				if err != nil {
@@ -161,9 +130,49 @@ func newInstallCmd() *cobra.Command {
 				meta := buildMeta(*cfg, client)
 				meta.Platforms = unionPlatforms(lock.Meta.Platforms, meta.Platforms)
 				lock.Meta = meta
+
+			}
+
+			// 4. Set up paths
+			paths, err := env.NewPaths()
+			if err != nil {
+				return fmt.Errorf("setting up paths: %w", err)
+			}
+			if err := paths.EnsureDirs(); err != nil {
+				return fmt.Errorf("creating directories: %w", err)
+			}
+
+			// 5. Build download items from the lockfile and filter out already installed
+			items, err := buildDownloadItems(lock, runtime.GOOS, runtime.GOARCH)
+			if err != nil {
+				return fmt.Errorf("building download items: %w", err)
+			}
+			items = installer.FilterInstalled(items, paths)
+
+			// 6. Download, verify, and extract (skip if nothing to install)
+			if len(items) == 0 {
+				ui.Fprint(out, ui.Success, "languages/tools already installed", "")
+			} else {
+				if err := installer.DownloadVerify(items, paths); err != nil {
+					return fmt.Errorf("install failed: %w", err)
+				}
+			}
+
+			// 7. Set up project dirs (venvs, etc.) — always runs so project-level
+			// state (venv version, go workspace) reflects the current config even
+			// when all languages/tools were already installed globally.
+			if err := ensureProjectDirs(errOut, *cfg, paths); err != nil {
+				return fmt.Errorf("creating project directories: %w", err)
+			}
+
+			// 8. Write the updated lockfile only after downloads succeed. A true no-op
+			// leaves the file untouched: no rewrite, no meta drift.
+			if needsLockUpdate {
 				if err := lockfile.Write("compendium.lock", lock); err != nil {
 					return fmt.Errorf("writing lockfile: %w", err)
 				}
+			} else {
+				ui.Fprint(out, ui.Success, "lockfile up to date", "")
 			}
 
 			ui.Fprint(out, ui.Success, "environment ready", "")
@@ -430,4 +439,47 @@ func unionPlatforms(base, add []string) []string {
 		}
 	}
 	return base
+}
+
+// buildDownloadItems converts the lockfile's language and tool entries into
+// InstallItems populated with the locked artifact for (platform, arch).
+func buildDownloadItems(lock *lockfile.Lockfile, platform, arch string) ([]installer.InstallItem, error) {
+	langs, err := buildSectionItems(lock.Languages, "languages", platform, arch)
+	if err != nil {
+		return nil, err
+	}
+	tools, err := buildSectionItems(lock.Tools, "tools", platform, arch)
+	if err != nil {
+		return nil, err
+	}
+	return append(langs, tools...), nil
+}
+
+func buildSectionItems(entries []lockfile.Entry, kind, platform, arch string) ([]installer.InstallItem, error) {
+	items := make([]installer.InstallItem, 0, len(entries))
+	for _, entry := range entries {
+		idx := slices.IndexFunc(entry.Artifacts, func(a lockfile.Artifact) bool {
+			return a.Platform == platform && a.Arch == arch
+		})
+		if idx == -1 {
+			return nil, fmt.Errorf("%s entry not found for platform: %s-%s", entry.Name, platform, arch)
+		}
+		matched := entry.Artifacts[idx]
+		name := entry.Name
+		if before, _, ok := strings.Cut(entry.Spec, "@"); ok {
+			name = before
+		}
+		items = append(items, installer.InstallItem{
+			Name:        name,
+			Version:     entry.Version,
+			Platform:    platform,
+			Arch:        arch,
+			Kind:        kind,
+			URL:         matched.URL,
+			Checksum:    matched.Checksum,
+			Strip:       matched.Strip,
+			LinkBinFrom: matched.LinkBinFrom,
+		})
+	}
+	return items, nil
 }

@@ -21,11 +21,15 @@ import (
 )
 
 type InstallItem struct {
-	Name     string
-	Version  string
-	Platform string
-	Arch     string
-	Kind     string
+	Name        string
+	Version     string
+	Platform    string
+	Arch        string
+	Kind        string
+	URL         string
+	Checksum    string
+	Strip       int
+	LinkBinFrom string
 }
 
 func Resolve(cfg config.Config) []InstallItem {
@@ -101,13 +105,13 @@ func FilterInstalled(items []InstallItem, paths *env.Paths) []InstallItem {
 	return newItems
 }
 
-func DownloadVerify(items []InstallItem, paths *env.Paths, client *registry.Client) error {
+func DownloadVerify(items []InstallItem, paths *env.Paths) error {
 	tmpDir := filepath.Join(paths.Root, "tmp")
-	_ = os.MkdirAll(tmpDir, 0755)
+	_ = os.MkdirAll(tmpDir, 0o755)
 	defer func() { _ = os.RemoveAll(tmpDir) }()
 
 	for _, item := range items {
-		if err := processItem(item, client, tmpDir, paths); err != nil {
+		if err := processItem(item, tmpDir, paths); err != nil {
 			return err
 		}
 	}
@@ -115,23 +119,20 @@ func DownloadVerify(items []InstallItem, paths *env.Paths, client *registry.Clie
 	return nil
 }
 
-func processItem(item InstallItem, client *registry.Client, tmpDir string, paths *env.Paths) error {
-	_ = os.MkdirAll(tmpDir, 0755)
+func processItem(item InstallItem, tmpDir string, paths *env.Paths) error {
+	_ = os.MkdirAll(tmpDir, 0o755)
 
-	// Lookup the artifact (gets URL, checksum, size)
-	artifact, _, err := client.Lookup(item.Kind, item.Name, item.Version, item.Platform, item.Arch)
-	if err != nil {
-		return fmt.Errorf("client lookup: %w", err)
+	// Download the tarball from item.URL
+	if item.URL == "" || item.Checksum == "" {
+		return fmt.Errorf("%s: empty URL: %s or Checksum: %s", item.Name, item.URL, item.Checksum)
 	}
-
-	// Download the tarball from artifact.URL
-	resp, err := http.Get(artifact.URL)
+	resp, err := http.Get(item.URL)
 	if err != nil {
 		return fmt.Errorf("fetching artifact: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	ext := archiveExt(artifact.URL)
+	ext := archiveExt(item.URL)
 	filePath := filepath.Join(tmpDir, item.Name+"-"+item.Version+ext)
 	file, err := os.Create(filePath)
 	if err != nil {
@@ -144,7 +145,7 @@ func processItem(item InstallItem, client *registry.Client, tmpDir string, paths
 		return fmt.Errorf("downloading %s: %w", item.Name, err)
 	}
 
-	// Verify checksum matches artifact.Checksum
+	// Verify checksum matches item.Checksum
 	f, err := os.Open(filePath)
 	if err != nil {
 		return fmt.Errorf("opening file for checksum: %w", err)
@@ -157,7 +158,7 @@ func processItem(item InstallItem, client *registry.Client, tmpDir string, paths
 	}
 
 	checksum := fmt.Sprintf("sha256:%x", hasher.Sum(nil))
-	if checksum != artifact.Checksum {
+	if checksum != item.Checksum {
 		ui.Print(ui.Fail, "checksum mismatch", item.Name)
 		return fmt.Errorf("checksum mismatch for %s", item.Name)
 	}
@@ -173,7 +174,7 @@ func processItem(item InstallItem, client *registry.Client, tmpDir string, paths
 
 	if isArchive(filePath) {
 		ui.Print(ui.Action, "extracting "+item.Name, "")
-		err = extract.Extract(filePath, destDir, artifact.Strip)
+		err = extract.Extract(filePath, destDir, item.Strip)
 		if err != nil {
 			ui.Print(ui.Fail, "extracting "+item.Name, err.Error())
 			return fmt.Errorf("extracting %s: %w", item.Name, err)
@@ -186,12 +187,12 @@ func processItem(item InstallItem, client *registry.Client, tmpDir string, paths
 			return fmt.Errorf("installing %s: %w", item.Name, err)
 		}
 	}
-	if artifact.LinkBinFrom != "" {
-		target := filepath.Join(destDir, artifact.LinkBinFrom)
+	if item.LinkBinFrom != "" {
+		target := filepath.Join(destDir, item.LinkBinFrom)
 		link := filepath.Join(destDir, "bin")
 
 		if info, err := os.Stat(target); err != nil || !info.IsDir() {
-			return fmt.Errorf("link_bin_from target %q missing or not a directory after extract", artifact.LinkBinFrom)
+			return fmt.Errorf("link_bin_from target %q missing or not a directory after extract", item.LinkBinFrom)
 		}
 
 		if _, err := os.Lstat(link); err == nil {
@@ -210,7 +211,7 @@ func processItem(item InstallItem, client *registry.Client, tmpDir string, paths
 	if item.Kind == "tools" {
 		binDir := filepath.Join(destDir, "bin")
 		if _, err := os.Stat(binDir); os.IsNotExist(err) {
-			_ = os.MkdirAll(binDir, 0755)
+			_ = os.MkdirAll(binDir, 0o755)
 			entries, _ := os.ReadDir(destDir)
 			for _, e := range entries {
 				if e.Name() == "bin" {
@@ -220,7 +221,7 @@ func processItem(item InstallItem, client *registry.Client, tmpDir string, paths
 				if err != nil {
 					continue
 				}
-				if info.Mode().IsRegular() && info.Mode()&0111 != 0 {
+				if info.Mode().IsRegular() && info.Mode()&0o111 != 0 {
 					_ = os.Rename(filepath.Join(destDir, e.Name()), filepath.Join(binDir, e.Name()))
 				}
 			}
@@ -251,7 +252,7 @@ func archiveExt(url string) string {
 }
 
 func installBinary(src, destDir, name string) error {
-	if err := os.MkdirAll(filepath.Join(destDir, "bin"), 0755); err != nil {
+	if err := os.MkdirAll(filepath.Join(destDir, "bin"), 0o755); err != nil {
 		return fmt.Errorf("creating directory: %w", err)
 	}
 
@@ -272,7 +273,7 @@ func installBinary(src, destDir, name string) error {
 		return fmt.Errorf("copying binary: %w", err)
 	}
 
-	return os.Chmod(dest, 0755)
+	return os.Chmod(dest, 0o755)
 }
 
 func satisfies(pinned, required string) bool {
