@@ -5,7 +5,11 @@ package cli
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"fmt"
 	"maps"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -15,6 +19,8 @@ import (
 
 	"github.com/ileanmjr88/compendium/internal/buildinfo"
 	"github.com/ileanmjr88/compendium/internal/config"
+	"github.com/ileanmjr88/compendium/internal/env"
+	"github.com/ileanmjr88/compendium/internal/installer"
 	"github.com/ileanmjr88/compendium/internal/lockfile"
 	"github.com/ileanmjr88/compendium/internal/pkglock"
 	"github.com/ileanmjr88/compendium/internal/registry"
@@ -67,7 +73,7 @@ func TestInstallCmdEarlyExits(t *testing.T) {
 				writeFile(t, "compendium.lock", tc.lockRaw)
 			}
 
-			cmd := newInstallCmd()
+			cmd := newInstallCmd("http://127.0.0.1:1/unreachable/index.json")
 			var out, errOut bytes.Buffer
 			cmd.SetOut(&out)
 			cmd.SetErr(&errOut)
@@ -91,7 +97,7 @@ func TestInstallCmdEarlyExits(t *testing.T) {
 // TestInstallCmdFlagsIndependent is the ION-32 acceptance check: two install
 // commands built in the same process must not share flag state.
 func TestInstallCmdFlagsIndependent(t *testing.T) {
-	first := newInstallCmd()
+	first := newInstallCmd("")
 	if err := first.ParseFlags([]string{"--locked", "--allow-partial"}); err != nil {
 		t.Fatalf("parsing flags: %v", err)
 	}
@@ -103,7 +109,7 @@ func TestInstallCmdFlagsIndependent(t *testing.T) {
 		}
 	}
 
-	second := newInstallCmd()
+	second := newInstallCmd("")
 	for _, name := range []string{"frozen", "locked", "allow-partial"} {
 		if got, _ := second.Flags().GetBool(name); got {
 			t.Errorf("second: --%s = true, want false (state leaked from first)", name)
@@ -781,4 +787,352 @@ func TestResolvePackages(t *testing.T) {
 			t.Errorf("len(got) = %d, want 0", len(got))
 		}
 	})
+}
+
+// serveTestTarball builds a single-file gzipped tar archive containing
+// hello.txt with content, serves it over HTTP, and returns its URL, sha256
+// checksum, and byte size.
+func serveTestTarball(t *testing.T, content string) (string, string, int64) {
+	t.Helper()
+	tarData := registrytest.CreateTarFromFiles(t, []registrytest.TarFile{
+		{Name: "hello.txt", Content: []byte(content), Mode: 0o644},
+	})
+	tarGz := registrytest.CompressGzip(t, tarData)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(tarGz)
+	}))
+	t.Cleanup(srv.Close)
+	checksum := fmt.Sprintf("sha256:%x", sha256.Sum256(tarGz))
+	return srv.URL + "/artifact.tar.gz", checksum, int64(len(tarGz))
+}
+
+func TestBuildDownloadItems(t *testing.T) {
+	t.Run("selects matching platform and parses @ specs", func(t *testing.T) {
+		lock := &lockfile.Lockfile{
+			Languages: []lockfile.Entry{
+				{
+					Name:    "c",
+					Spec:    "gcc@12.2.1",
+					Version: "12.2.1",
+					Source:  lockfile.SourceRegistry,
+					Artifacts: []lockfile.Artifact{
+						{Platform: "darwin", Arch: "arm64", URL: "https://example.com/gcc-darwin.tar.gz", Checksum: "sha256:aaa", Size: 10},
+						{Platform: "linux", Arch: "amd64", URL: "https://example.com/gcc-linux.tar.gz", Checksum: "sha256:bbb", Size: 20, Strip: 1},
+					},
+				},
+			},
+			Tools: []lockfile.Entry{
+				{
+					Name:    "cmake",
+					Spec:    "3.28.1",
+					Version: "3.28.1",
+					Source:  lockfile.SourceRegistry,
+					Artifacts: []lockfile.Artifact{
+						{Platform: "linux", Arch: "amd64", URL: "https://example.com/cmake.tar.gz", Checksum: "sha256:ccc", Size: 30, Strip: 1, LinkBinFrom: "bin-alt"},
+					},
+				},
+			},
+		}
+
+		got, err := buildDownloadItems(lock, "linux", "amd64")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		want := []installer.InstallItem{
+			{
+				Name:     "gcc",
+				Version:  "12.2.1",
+				Platform: "linux",
+				Arch:     "amd64",
+				Kind:     "languages",
+				URL:      "https://example.com/gcc-linux.tar.gz",
+				Checksum: "sha256:bbb",
+				Strip:    1,
+			},
+			{
+				Name:        "cmake",
+				Version:     "3.28.1",
+				Platform:    "linux",
+				Arch:        "amd64",
+				Kind:        "tools",
+				URL:         "https://example.com/cmake.tar.gz",
+				Checksum:    "sha256:ccc",
+				Strip:       1,
+				LinkBinFrom: "bin-alt",
+			},
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("buildDownloadItems() = %+v, want %+v", got, want)
+		}
+	})
+
+	t.Run("errors when entry lacks artifact for platform", func(t *testing.T) {
+		lock := &lockfile.Lockfile{
+			Languages: []lockfile.Entry{
+				{
+					Name:    "go",
+					Spec:    "1.22.0",
+					Version: "1.22.0",
+					Source:  lockfile.SourceRegistry,
+					Artifacts: []lockfile.Artifact{
+						{Platform: "linux", Arch: "amd64", URL: "https://example.com/go.tar.gz", Checksum: "sha256:aaa", Size: 10},
+					},
+				},
+			},
+		}
+
+		if _, err := buildDownloadItems(lock, "darwin", "arm64"); err == nil {
+			t.Fatal("expected error for missing platform artifact, got nil")
+		}
+	})
+}
+
+func TestInstallCmdFrozenUsesLockOffline(t *testing.T) {
+	platform := runtime.GOOS + "-" + runtime.GOARCH
+	tomlContent := `[compendium]
+name = "demo"
+version = "1"
+min_compendium = "0.1.0"
+
+[registry]
+source = "public"
+
+[languages]
+go = "1.22.0"
+`
+
+	t.Run("downloads locked artifact when registry is unreachable", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+
+		lockedURL, lockedChecksum, lockedSize := serveTestTarball(t, "from-locked-url")
+		writeFile(t, "compendium.toml", tomlContent)
+		lock := &lockfile.Lockfile{
+			Meta: lockfile.Meta{
+				Schema:            lockfile.CurrentSchema,
+				Project:           "demo",
+				CompendiumVersion: "0.1.2",
+				Platforms:         []string{platform},
+				Registry:          lockfile.RegistryMeta{Source: "public", IndexVersion: "2"},
+			},
+			Languages: []lockfile.Entry{
+				{
+					Name:    "go",
+					Spec:    "1.22.0",
+					Version: "1.22.0",
+					Source:  lockfile.SourceRegistry,
+					Artifacts: []lockfile.Artifact{
+						{
+							Platform: runtime.GOOS,
+							Arch:     runtime.GOARCH,
+							URL:      lockedURL,
+							Checksum: lockedChecksum,
+							Size:     lockedSize,
+						},
+					},
+				},
+			},
+		}
+		if err := lockfile.Write("compendium.lock", lock); err != nil {
+			t.Fatalf("lockfile.Write: %v", err)
+		}
+
+		cmd := newInstallCmd("http://127.0.0.1:1/unreachable/index.json")
+		var out, errOut bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetErr(&errOut)
+		cmd.SetArgs([]string{"--frozen"})
+
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("install --frozen failed: %v", err)
+		}
+
+		paths := env.NewPathsWithRoot(filepath.Join(home, ".local", "compendium"))
+		gotBytes, err := os.ReadFile(filepath.Join(paths.LanguageDir("go", "1.22.0"), "hello.txt"))
+		if err != nil {
+			t.Fatalf("reading extracted file: %v", err)
+		}
+		if string(gotBytes) != "from-locked-url" {
+			t.Errorf("extracted content = %q, want %q", string(gotBytes), "from-locked-url")
+		}
+	})
+
+	t.Run("fails on locked checksum mismatch without contacting registry", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		t.Setenv("HOME", t.TempDir())
+
+		lockedURL, _, lockedSize := serveTestTarball(t, "tampered-bytes")
+		writeFile(t, "compendium.toml", tomlContent)
+		lock := &lockfile.Lockfile{
+			Meta: lockfile.Meta{
+				Schema:            lockfile.CurrentSchema,
+				Project:           "demo",
+				CompendiumVersion: "0.1.2",
+				Platforms:         []string{platform},
+				Registry:          lockfile.RegistryMeta{Source: "public", IndexVersion: "2"},
+			},
+			Languages: []lockfile.Entry{
+				{
+					Name:    "go",
+					Spec:    "1.22.0",
+					Version: "1.22.0",
+					Source:  lockfile.SourceRegistry,
+					Artifacts: []lockfile.Artifact{
+						{
+							Platform: runtime.GOOS,
+							Arch:     runtime.GOARCH,
+							URL:      lockedURL,
+							Checksum: "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+							Size:     lockedSize,
+						},
+					},
+				},
+			},
+		}
+		if err := lockfile.Write("compendium.lock", lock); err != nil {
+			t.Fatalf("lockfile.Write: %v", err)
+		}
+
+		cmd := newInstallCmd("http://127.0.0.1:1/unreachable/index.json")
+		var out, errOut bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetErr(&errOut)
+		cmd.SetArgs([]string{"--frozen"})
+
+		err := cmd.Execute()
+		if err == nil || !strings.Contains(err.Error(), "checksum mismatch") {
+			t.Fatalf("error = %v, want checksum mismatch", err)
+		}
+	})
+}
+
+func TestInstallCmdUsesLockedArtifactWhenRegistryDiffers(t *testing.T) {
+	t.Chdir(t.TempDir())
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	platform := runtime.GOOS + "-" + runtime.GOARCH
+	lockedGoURL, lockedGoChecksum, lockedGoSize := serveTestTarball(t, "from-lock-A")
+
+	// Live registry serves DIFFERENT bytes for go 1.22.0 plus the newly added cmake tool.
+	liveGoTar := registrytest.CompressGzip(t, registrytest.CreateTarFromFiles(t, []registrytest.TarFile{
+		{Name: "hello.txt", Content: []byte("from-live-registry-B"), Mode: 0o644},
+	}))
+	liveCmakeTar := registrytest.CompressGzip(t, registrytest.CreateTarFromFiles(t, []registrytest.TarFile{
+		{Name: "hello.txt", Content: []byte("from-live-cmake"), Mode: 0o644},
+	}))
+	indexURL := registrytest.NewServer(t, "2",
+		registrytest.TestFile{
+			Name:       "go",
+			Kind:       registrytest.LanguagesFile,
+			IndexEntry: registry.IndexEntry{Latest: "1.22.0"},
+			Tarball:    liveGoTar,
+			File: registry.ToolFile{
+				"1.22.0": {
+					Platforms: registry.PlatformMap{
+						runtime.GOOS: {runtime.GOARCH: {}},
+					},
+				},
+			},
+		},
+		registrytest.TestFile{
+			Name:       "cmake",
+			Kind:       registrytest.ToolFile,
+			IndexEntry: registry.IndexEntry{Latest: "3.28.1"},
+			Tarball:    liveCmakeTar,
+			File: registry.ToolFile{
+				"3.28.1": {
+					Platforms: registry.PlatformMap{
+						runtime.GOOS: {runtime.GOARCH: {}},
+					},
+				},
+			},
+		},
+	)
+
+	// Existing lock pins go to lockedGoURL; compendium.toml keeps go and adds cmake.
+	writeFile(t, "compendium.toml", `[compendium]
+name = "demo"
+version = "1"
+min_compendium = "0.1.0"
+
+[registry]
+source = "public"
+
+[languages]
+go = "1.22.0"
+
+[tools]
+cmake = "3.28.1"
+`)
+
+	initialLock := &lockfile.Lockfile{
+		Meta: lockfile.Meta{
+			Schema:            lockfile.CurrentSchema,
+			Project:           "demo",
+			CompendiumVersion: "0.1.2",
+			Platforms:         []string{platform},
+			Registry:          lockfile.RegistryMeta{Source: "public", IndexVersion: "2"},
+		},
+		Languages: []lockfile.Entry{
+			{
+				Name:    "go",
+				Spec:    "1.22.0",
+				Version: "1.22.0",
+				Source:  lockfile.SourceRegistry,
+				Artifacts: []lockfile.Artifact{
+					{
+						Platform: runtime.GOOS,
+						Arch:     runtime.GOARCH,
+						URL:      lockedGoURL,
+						Checksum: lockedGoChecksum,
+						Size:     lockedGoSize,
+					},
+				},
+			},
+		},
+	}
+	if err := lockfile.Write("compendium.lock", initialLock); err != nil {
+		t.Fatalf("lockfile.Write: %v", err)
+	}
+
+	cmd := newInstallCmd(indexURL)
+	var out, errOut bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&errOut)
+
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("install failed: %v", err)
+	}
+
+	paths := env.NewPathsWithRoot(filepath.Join(home, ".local", "compendium"))
+
+	goBytes, err := os.ReadFile(filepath.Join(paths.LanguageDir("go", "1.22.0"), "hello.txt"))
+	if err != nil {
+		t.Fatalf("reading extracted go file: %v", err)
+	}
+	if string(goBytes) != "from-lock-A" {
+		t.Errorf("go content = %q, want %q (should use locked artifact, not live registry)", string(goBytes), "from-lock-A")
+	}
+
+	cmakeBytes, err := os.ReadFile(filepath.Join(paths.ToolDir("cmake", "3.28.1"), "hello.txt"))
+	if err != nil {
+		t.Fatalf("reading extracted cmake file: %v", err)
+	}
+	if string(cmakeBytes) != "from-live-cmake" {
+		t.Errorf("cmake content = %q, want %q", string(cmakeBytes), "from-live-cmake")
+	}
+
+	updatedLock, err := lockfile.Load("compendium.lock")
+	if err != nil {
+		t.Fatalf("reloading lockfile: %v", err)
+	}
+	if len(updatedLock.Languages) != 1 || updatedLock.Languages[0].Artifacts[0].URL != lockedGoURL || updatedLock.Languages[0].Artifacts[0].Checksum != lockedGoChecksum {
+		t.Errorf("locked go artifact was overwritten: got %+v", updatedLock.Languages)
+	}
+	if len(updatedLock.Tools) != 1 || updatedLock.Tools[0].Name != "cmake" {
+		t.Errorf("expected cmake in updated lockfile, got %+v", updatedLock.Tools)
+	}
 }
