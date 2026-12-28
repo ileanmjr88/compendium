@@ -1023,7 +1023,8 @@ func TestInstallCmdUsesLockedArtifactWhenRegistryDiffers(t *testing.T) {
 	liveCmakeTar := registrytest.CompressGzip(t, registrytest.CreateTarFromFiles(t, []registrytest.TarFile{
 		{Name: "hello.txt", Content: []byte("from-live-cmake"), Mode: 0o644},
 	}))
-	indexURL := registrytest.NewServer(t, "2",
+	indexURL := registrytest.NewServer(
+		t, "2",
 		registrytest.TestFile{
 			Name:       "go",
 			Kind:       registrytest.LanguagesFile,
@@ -1134,5 +1135,149 @@ cmake = "3.28.1"
 	}
 	if len(updatedLock.Tools) != 1 || updatedLock.Tools[0].Name != "cmake" {
 		t.Errorf("expected cmake in updated lockfile, got %+v", updatedLock.Tools)
+	}
+}
+
+func TestInstallCmdFastFail(t *testing.T) {
+	t.Chdir(t.TempDir())
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	currentPlat := runtime.GOOS + "-" + runtime.GOARCH
+	otherOS, otherArch := "linux", "arm64"
+	if runtime.GOOS == "linux" {
+		otherOS, otherArch = "darwin", "arm64"
+	}
+	otherPlat := otherOS + "-" + otherArch
+
+	indexURL := registrytest.NewServer(t, "2",
+		registrytest.TestFile{
+			Name:       "python",
+			Kind:       registrytest.LanguagesFile,
+			IndexEntry: registry.IndexEntry{Latest: "3.12.1"},
+			File: registry.ToolFile{
+				"3.12.1": {
+					Platforms: registry.PlatformMap{
+						runtime.GOOS: {runtime.GOARCH: {}},
+					},
+				},
+			},
+		},
+		registrytest.TestFile{
+			Name:       "cmake",
+			Kind:       registrytest.ToolFile,
+			IndexEntry: registry.IndexEntry{Latest: "3.28.1"},
+			File: registry.ToolFile{
+				"3.28.1": {
+					Platforms: registry.PlatformMap{
+						runtime.GOOS: {runtime.GOARCH: {}},
+						otherOS:      {otherArch: {}},
+					},
+				},
+			},
+		},
+	)
+
+	writeFile(t, "compendium.toml", `[compendium]
+name = "demo"
+version = "1"
+min_compendium = "0.1.0"
+
+[registry]
+source = "public"
+
+[languages]
+python = "3.12.1"
+
+[tools]
+cmake = "3.28.1"
+`)
+
+	initialLock := &lockfile.Lockfile{
+		Meta: lockfile.Meta{
+			Schema:            lockfile.CurrentSchema,
+			Project:           "demo",
+			CompendiumVersion: "0.1.2",
+			Platforms:         []string{currentPlat, otherPlat},
+			Registry:          lockfile.RegistryMeta{Source: "public", IndexVersion: "2"},
+		},
+		Languages: []lockfile.Entry{
+			{
+				Name:    "python",
+				Spec:    "3.11.0",
+				Version: "3.11.0",
+				Source:  lockfile.SourceRegistry,
+				Artifacts: []lockfile.Artifact{
+					{
+						Platform: runtime.GOOS,
+						Arch:     runtime.GOARCH,
+						URL:      "https://example.com/python-3.11.0.tar.gz",
+						Checksum: "sha256:aaa",
+						Size:     100,
+					},
+				},
+			},
+		},
+	}
+
+	if err := lockfile.Write("compendium.lock", initialLock); err != nil {
+		t.Fatalf("lockfile.Write: %v", err)
+	}
+	originalLockfile, err := os.ReadFile("compendium.lock")
+	if err != nil {
+		t.Fatalf("ReadFile compendium.lock: %v", err)
+	}
+
+	// Seed an existing project venv for the previously locked Python version.
+	paths := env.NewPathsWithRoot(filepath.Join(home, ".local", "compendium"))
+	venvDir := filepath.Join(paths.ProjectDir("demo"), "venv")
+	if err := os.MkdirAll(venvDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll venv: %v", err)
+	}
+	writeFile(t, filepath.Join(venvDir, "pyvenv.cfg"), "version = 3.11.0\n")
+	writeFile(t, filepath.Join(venvDir, "keep.txt"), "do-not-wipe")
+
+	cmd := newInstallCmd(indexURL)
+	var out, errOut bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&errOut)
+
+	err = cmd.Execute()
+	if err == nil {
+		t.Fatal("expected install to fail for missing platform coverage, got nil")
+	}
+	if !strings.Contains(err.Error(), otherPlat) || !strings.Contains(err.Error(), "--allow-partial") {
+		t.Fatalf("error = %q, want it to mention %q and --allow-partial", err, otherPlat)
+	}
+
+	if _, err := os.Stat(paths.LanguageDir("python", "3.12.1")); !os.IsNotExist(err) {
+		t.Errorf("python 3.12.1 should not have been downloaded, stat err = %v", err)
+	}
+	if _, err := os.Stat(paths.ToolDir("cmake", "3.28.1")); !os.IsNotExist(err) {
+		t.Errorf("cmake 3.28.1 should not have been downloaded, stat err = %v", err)
+	}
+
+	gotCfg, err := os.ReadFile(filepath.Join(venvDir, "pyvenv.cfg"))
+	if err != nil {
+		t.Fatalf("reading venv pyvenv.cfg: %v", err)
+	}
+	if string(gotCfg) != "version = 3.11.0\n" {
+		t.Errorf("venv pyvenv.cfg = %q, want %q", string(gotCfg), "version = 3.11.0\n")
+	}
+
+	gotKeep, err := os.ReadFile(filepath.Join(venvDir, "keep.txt"))
+	if err != nil {
+		t.Fatalf("reading venv keep.txt: %v", err)
+	}
+	if string(gotKeep) != "do-not-wipe" {
+		t.Errorf("venv keep.txt = %q, want %q", string(gotKeep), "do-not-wipe")
+	}
+
+	afterLockfile, err := os.ReadFile("compendium.lock")
+	if err != nil {
+		t.Fatalf("re-reading compendium.lock: %v", err)
+	}
+	if !bytes.Equal(afterLockfile, originalLockfile) {
+		t.Errorf("compendium.lock was modified on rejected install")
 	}
 }
