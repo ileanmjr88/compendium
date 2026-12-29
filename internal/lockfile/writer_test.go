@@ -16,9 +16,10 @@ import (
 const writeHeader = "# compendium.lock\n# AUTO-GENERATED. Do not edit by hand. Commit to version control.\n"
 
 // unsortedLockfile returns a valid Lockfile whose every slice is deliberately
-// out of canonical order: languages/tools not sorted by name, artifacts not
-// sorted by (platform, arch), packages not sorted by ecosystem. Write must
-// reorder all of these into a stable canonical form before serializing.
+// out of canonical order: meta.platforms not sorted lexicographically,
+// languages/tools not sorted by name, artifacts not sorted by (platform, arch),
+// packages not sorted by ecosystem. Write must reorder all of these into a
+// stable canonical form before serializing.
 func unsortedLockfile() Lockfile {
 	return Lockfile{
 		Meta: Meta{
@@ -108,6 +109,7 @@ func TestWriteDeterministic(t *testing.T) {
 
 	// Reverse every slice. The data is unchanged, only the order differs, so
 	// Write's sort must yield the exact same bytes.
+	slices.Reverse(lf.Meta.Platforms)
 	slices.Reverse(lf.Languages)
 	slices.Reverse(lf.Tools)
 	for i := range lf.Languages {
@@ -217,5 +219,23 @@ func TestWritePermissions(t *testing.T) {
 	got := info.Mode().Perm()
 	if got != 0o644 {
 		t.Errorf("permission incorrect got: %#o, want: 0644", got)
+	}
+}
+
+func TestWriteSortsPlatforms(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "compendium.lock")
+	lf := unsortedLockfile()
+	if err := Write(path, &lf); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+
+	got, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	want := []string{"darwin-arm64", "linux-amd64"}
+	if !slices.Equal(got.Meta.Platforms, want) {
+		t.Errorf("meta.platforms not sorted: got %v, want %v", got.Meta.Platforms, want)
 	}
 }

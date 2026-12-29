@@ -14,6 +14,8 @@ import (
 )
 
 func Write(path string, lf *Lockfile) error {
+	slices.Sort(lf.Meta.Platforms)
+
 	slices.SortFunc(lf.Languages, func(a, b Entry) int {
 		return cmp.Compare(a.Name, b.Name)
 	})
