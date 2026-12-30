@@ -34,7 +34,8 @@ const (
 //
 // Order is [declared, sibling] and must never be sorted. It feeds the digest
 // composition, which is frozen at lockfile schema v1.
-func cover(root, declared string) ([]string, error) {
+func cover(root *os.Root, declared string) ([]string, error) {
+	declared = filepath.Clean(declared)
 	paths := []string{declared}
 	if filepath.Base(declared) != vcpkgManifest {
 		return paths, nil
@@ -42,7 +43,7 @@ func cover(root, declared string) ([]string, error) {
 
 	sibling := filepath.Join(filepath.Dir(declared), vcpkgConfig)
 
-	if _, err := os.Stat(filepath.Join(root, sibling)); err == nil {
+	if _, err := root.Stat(sibling); err == nil {
 		paths = append(paths, sibling)
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		// Not-exist is expected. Any other failure (permissions, I/O) would

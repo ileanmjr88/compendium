@@ -5,6 +5,7 @@ package pkglock
 
 import (
 	"fmt"
+	"os"
 )
 
 type Result struct {
@@ -13,16 +14,22 @@ type Result struct {
 }
 
 func Resolve(root, ecosystem, declared string) (Result, error) {
-	paths, err := cover(root, declared)
+	rootPath, err := os.OpenRoot(root)
+	if err != nil {
+		return Result{}, fmt.Errorf("open root %q: %w", root, err)
+	}
+	defer func() { _ = rootPath.Close() }()
+
+	paths, err := cover(rootPath, declared)
 	if err != nil {
 		return Result{}, fmt.Errorf("package %q: covering %q: %w", ecosystem, declared, err)
 	}
 
-	if err := preflight(root, ecosystem, paths); err != nil {
+	if err := preflight(rootPath, ecosystem, paths); err != nil {
 		return Result{}, err
 	}
 
-	digest, err := digest(root, paths)
+	digest, err := digest(rootPath, paths)
 	if err != nil {
 		return Result{}, fmt.Errorf("package %q: %w", ecosystem, err)
 	}
