@@ -22,19 +22,20 @@ import (
 //
 // Errors are returned, never printed: rendering belongs to the CLI layer,
 // which owns the ui package.
-func preflight(root, ecosystem string, paths []string) error {
+func preflight(root *os.Root, ecosystem string, paths []string) error {
 	var errs []error
 
 	for _, p := range paths {
-		abs := filepath.Join(root, p)
+		abs := filepath.Join(root.Name(), p)
 
-		info, err := os.Stat(abs)
+		info, err := root.Stat(p)
 		if errors.Is(err, fs.ErrNotExist) {
 			errs = append(errs, fmt.Errorf(
 				"package %q references lockfile %q but it was not found\n"+
 					"  expected at: %s\n"+
 					"  hint: generate it, or remove the entry from [packages]",
-				ecosystem, p, abs))
+				ecosystem, p, abs,
+			))
 			continue
 		} else if err != nil {
 			errs = append(errs, fmt.Errorf("package %q: checking %s: %w", ecosystem, p, err))
@@ -43,7 +44,8 @@ func preflight(root, ecosystem string, paths []string) error {
 			errs = append(errs, fmt.Errorf(
 				"package %q references lockfile %q but it is not a regular file\n"+
 					"  found at: %s",
-				ecosystem, p, abs))
+				ecosystem, p, abs,
+			))
 			// Without this, the Open below would succeed on a directory and
 			// report a second, more confusing error for the same path.
 			continue
@@ -52,13 +54,14 @@ func preflight(root, ecosystem string, paths []string) error {
 		// Stat cannot answer "is this readable" — permission bits lie once
 		// root, ACLs or mount options are involved. Opening it is the only
 		// honest check.
-		f, err := os.Open(abs)
+		f, err := root.Open(p)
 		if err != nil {
 			errs = append(errs, fmt.Errorf(
 				"package %q references lockfile %q but it is not readable\n"+
 					"  found at: %s\n"+
 					"  hint: %v",
-				ecosystem, p, abs, err))
+				ecosystem, p, abs, err,
+			))
 			continue
 		}
 		_ = f.Close()

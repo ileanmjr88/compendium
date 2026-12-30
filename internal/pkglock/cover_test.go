@@ -4,9 +4,21 @@
 package pkglock
 
 import (
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 )
+
+func openTestRoot(t *testing.T, dir string) *os.Root {
+	t.Helper()
+	r, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatalf("os.OpenRoot(%q): %v", dir, err)
+	}
+	t.Cleanup(func() { _ = r.Close() })
+	return r
+}
 
 // TestCover pins which files a [packages] entry's digest spans.
 //
@@ -56,15 +68,26 @@ func TestCover(t *testing.T) {
 			[]string{"nope.json"},
 		},
 		{
-			"missing root falls back to single file",
-			"testdata/does-not-exist", "vcpkg.json",
-			[]string{"vcpkg.json"},
+			"leading dot-slash normalized for vcpkg with sibling",
+			"testdata/vcpkg-sibling", "./vcpkg.json",
+			[]string{"vcpkg.json", "vcpkg-configuration.json"},
+		},
+		{
+			"leading dot-slash normalized for non-vcpkg",
+			"testdata", "./requirements.txt",
+			[]string{"requirements.txt"},
+		},
+		{
+			"nested redundant segments normalized",
+			"testdata/vcpkg-nested", "./deps/../deps/vcpkg.json",
+			[]string{"deps/vcpkg.json", "deps/vcpkg-configuration.json"},
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := cover(tt.root, tt.declared)
+			r := openTestRoot(t, tt.root)
+			got, err := cover(r, tt.declared)
 			if err != nil {
 				t.Fatalf("cover(%q, %q): unexpected error: %v", tt.root, tt.declared, err)
 			}
@@ -72,5 +95,26 @@ func TestCover(t *testing.T) {
 				t.Errorf("cover(%q, %q) = %v, want %v", tt.root, tt.declared, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestCoverRejectsEscapingSiblingSymlink(t *testing.T) {
+	outside := t.TempDir()
+	secret := filepath.Join(outside, "vcpkg-configuration.json")
+	if err := os.WriteFile(secret, []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "vcpkg.json"), []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secret, filepath.Join(root, "vcpkg-configuration.json")); err != nil {
+		t.Fatal(err)
+	}
+
+	r := openTestRoot(t, root)
+	if _, err := cover(r, "vcpkg.json"); err == nil {
+		t.Fatal("want error when vcpkg-configuration.json symlink escapes root, got nil")
 	}
 }

@@ -7,11 +7,10 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"os"
-	"path/filepath"
 )
 
-func fileDigest(path string) ([32]byte, error) {
-	raw, err := os.ReadFile(path)
+func fileDigest(root *os.Root, path string) ([32]byte, error) {
+	raw, err := root.ReadFile(path)
 	if err != nil {
 		return [32]byte{}, fmt.Errorf("reading %s: %w", path, err)
 	}
@@ -19,14 +18,14 @@ func fileDigest(path string) ([32]byte, error) {
 	return sha256.Sum256(normalize(raw)), nil
 }
 
-func digest(root string, paths []string) (string, error) {
+func digest(root *os.Root, paths []string) (string, error) {
 	if len(paths) == 0 {
 		return "", fmt.Errorf("no paths given")
 	}
 
 	var digests [][32]byte
 	for _, p := range paths {
-		d, err := fileDigest(filepath.Join(root, p))
+		d, err := fileDigest(root, p)
 		if err != nil {
 			return "", err
 		}

@@ -60,7 +60,8 @@ func TestDigest(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := digest(tt.root, tt.paths)
+			r := openTestRoot(t, tt.root)
+			got, err := digest(r, tt.paths)
 			if err != nil {
 				t.Fatalf("digest(%q, %v): unexpected error: %v", tt.root, tt.paths, err)
 			}
@@ -75,14 +76,14 @@ func TestDigest(t *testing.T) {
 // to span, digest hashes. The nested fixture is a copy of vcpkg-sibling, so
 // the composed value must be identical despite the different declared path.
 func TestDigestThroughCover(t *testing.T) {
-	const root = "testdata/vcpkg-nested"
+	r := openTestRoot(t, "testdata/vcpkg-nested")
 
-	paths, err := cover(root, "deps/vcpkg.json")
+	paths, err := cover(r, "deps/vcpkg.json")
 	if err != nil {
 		t.Fatalf("cover: %v", err)
 	}
 
-	got, err := digest(root, paths)
+	got, err := digest(r, paths)
 	if err != nil {
 		t.Fatalf("digest: %v", err)
 	}
@@ -108,7 +109,8 @@ func TestDigestErrors(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := digest(tt.root, tt.paths)
+			r := openTestRoot(t, tt.root)
+			got, err := digest(r, tt.paths)
 			if err == nil {
 				t.Fatalf("digest(%q, %v) = %q, want an error", tt.root, tt.paths, got)
 			}
@@ -123,7 +125,8 @@ func TestDigestErrors(t *testing.T) {
 // checksum without the sha256: prefix, and the value is compared as a string
 // against what is already stored in compendium.lock.
 func TestDigestFormat(t *testing.T) {
-	got, err := digest("testdata/vcpkg-alone", []string{"vcpkg.json"})
+	r := openTestRoot(t, "testdata/vcpkg-alone")
+	got, err := digest(r, []string{"vcpkg.json"})
 	if err != nil {
 		t.Fatal(err)
 	}
