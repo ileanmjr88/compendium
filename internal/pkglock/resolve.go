@@ -1,9 +1,11 @@
 // Copyright 2026 Ilean Monterrubio Jr
 // SPDX-License-Identifier: Apache-2.0
 
+// Package pkglock checks and hashes declared ecosystem lockfiles.
 package pkglock
 
 import (
+	"errors"
 	"fmt"
 	"os"
 )
@@ -12,6 +14,8 @@ type Result struct {
 	Digest string   // "sha256:<hex>"
 	Covers []string // project-root-relative, hash-composition order
 }
+
+var ErrNotFound = errors.New("not found")
 
 func Resolve(root, ecosystem, declared string) (Result, error) {
 	rootPath, err := os.OpenRoot(root)

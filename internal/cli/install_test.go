@@ -6,6 +6,7 @@ package cli
 import (
 	"bytes"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"maps"
 	"net/http"
@@ -733,9 +734,12 @@ func TestPkgDigests(t *testing.T) {
 
 func TestResolvePackages(t *testing.T) {
 	t.Run("empty packages", func(t *testing.T) {
-		got, err := resolvePackages(t.TempDir(), nil)
+		got, missing, err := resolvePackages(t.TempDir(), nil)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(missing) != 0 {
+			t.Errorf("len(missing) = %d, want 0", len(missing))
 		}
 		if len(got) != 0 {
 			t.Errorf("len(got) = %d, want 0", len(got))
@@ -747,12 +751,15 @@ func TestResolvePackages(t *testing.T) {
 		writeFile(t, filepath.Join(dir, "package-lock.json"), `{"lockfileVersion": 3}`)
 		writeFile(t, filepath.Join(dir, "uv.lock"), "version = 1\n")
 
-		got, err := resolvePackages(dir, config.Packages{
+		got, missing, err := resolvePackages(dir, config.Packages{
 			"npm": "package-lock.json",
 			"uv":  "uv.lock",
 		})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(missing) != 0 {
+			t.Errorf("len(missing) = %d, want 0", len(missing))
 		}
 		if len(got) != 2 {
 			t.Fatalf("len(got) = %d, want 2", len(got))
@@ -771,22 +778,102 @@ func TestResolvePackages(t *testing.T) {
 		}
 	})
 
-	t.Run("joins errors across missing lockfiles", func(t *testing.T) {
+	t.Run("collects missing lockfiles separately from hard errors", func(t *testing.T) {
 		dir := t.TempDir()
-		got, err := resolvePackages(dir, config.Packages{
+		got, missing, err := resolvePackages(dir, config.Packages{
 			"npm": "package-lock.json",
 			"uv":  "uv.lock",
 		})
-		if err == nil {
-			t.Fatal("expected error for missing lockfiles, got nil")
+		if err != nil {
+			t.Fatalf("unexpected hard error: %v", err)
 		}
-		if !strings.Contains(err.Error(), `"npm"`) || !strings.Contains(err.Error(), `"uv"`) {
-			t.Errorf("error = %q, want it to report both missing ecosystems", err)
+		if len(missing) != 2 {
+			t.Fatalf("len(missing) = %d, want 2", len(missing))
+		}
+		joined := errors.Join(missing...).Error()
+		if !strings.Contains(joined, `"npm"`) || !strings.Contains(joined, `"uv"`) {
+			t.Errorf("missing = %q, want it to report both missing ecosystems", joined)
 		}
 		if len(got) != 0 {
 			t.Errorf("len(got) = %d, want 0", len(got))
 		}
 	})
+
+	t.Run("separates missing lockfiles from hard errors", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.Mkdir(filepath.Join(dir, "uv.lock"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		got, missing, err := resolvePackages(dir, config.Packages{
+			"npm": "package-lock.json",
+			"uv":  "uv.lock",
+		})
+		if err == nil || !strings.Contains(err.Error(), `"uv"`) {
+			t.Errorf("hard error = %v, want uv directory error", err)
+		}
+		if len(missing) != 1 || !strings.Contains(missing[0].Error(), `"npm"`) {
+			t.Errorf("missing = %v, want 1 error for npm", missing)
+		}
+		if len(got) != 0 {
+			t.Errorf("len(got) = %d, want 0", len(got))
+		}
+	})
+
+	t.Run("mixed vcpkg missing and unreadable is a hard error", func(t *testing.T) {
+		dir := t.TempDir()
+		sibling := filepath.Join(dir, "vcpkg-configuration.json")
+		if err := os.WriteFile(sibling, []byte(`{}`), 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(sibling, 0o644) })
+
+		// Skip if permissions are not enforced (e.g. running as root).
+		if f, err := os.Open(sibling); err == nil {
+			_ = f.Close()
+			t.Skip("permissions not enforced in this environment")
+		}
+
+		got, missing, err := resolvePackages(dir, config.Packages{
+			"vcpkg": "vcpkg.json",
+		})
+		if err == nil || !strings.Contains(err.Error(), "not readable") {
+			t.Errorf("hard error = %v, want unreadable vcpkg-configuration.json error", err)
+		}
+		if len(missing) != 0 {
+			t.Errorf("missing = %v, want empty when another covered file has a hard error", missing)
+		}
+		if len(got) != 0 {
+			t.Errorf("len(got) = %d, want 0", len(got))
+		}
+	})
+}
+
+func TestAllNotFound(t *testing.T) {
+	notFound1 := fmt.Errorf("a: %w", pkglock.ErrNotFound)
+	notFound2 := fmt.Errorf("b: %w", pkglock.ErrNotFound)
+	other := errors.New("permission denied")
+
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "nil", err: nil, want: false},
+		{name: "single not found", err: notFound1, want: true},
+		{name: "single other error", err: other, want: false},
+		{name: "joined all not found", err: errors.Join(notFound1, notFound2), want: true},
+		{name: "joined mixed", err: errors.Join(notFound1, other), want: false},
+		{name: "nested joined mixed", err: errors.Join(notFound1, errors.Join(notFound2, other)), want: false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := allNotFound(tc.err); got != tc.want {
+				t.Errorf("allNotFound(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
 }
 
 // serveTestTarball builds a single-file gzipped tar archive containing
@@ -1280,4 +1367,314 @@ cmake = "3.28.1"
 	if !bytes.Equal(afterLockfile, originalLockfile) {
 		t.Errorf("compendium.lock was modified on rejected install")
 	}
+}
+
+func TestInstallCmdMissingPackageLockfile(t *testing.T) {
+	tomlWithPkg := `[compendium]
+name = "demo"
+version = "1"
+min_compendium = "0.1.0"
+
+[registry]
+source = "public"
+
+[languages]
+go = "1.22.0"
+
+[packages]
+npm = "package-lock.json"
+`
+
+	t.Run("normal install installs tools, omits missing package, and warns", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+
+		indexURL := registrytest.NewServer(t, "2", registrytest.TestFile{
+			Name:       "go",
+			Kind:       registrytest.LanguagesFile,
+			IndexEntry: registry.IndexEntry{Latest: "1.22.0"},
+			File: registry.ToolFile{
+				"1.22.0": {
+					Platforms: registry.PlatformMap{
+						runtime.GOOS: {runtime.GOARCH: {}},
+					},
+				},
+			},
+		})
+		writeFile(t, "compendium.toml", tomlWithPkg)
+
+		cmd := newInstallCmd(indexURL)
+		var out, errOut bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetErr(&errOut)
+
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("install failed: %v", err)
+		}
+
+		paths := env.NewPathsWithRoot(filepath.Join(home, ".local", "compendium"))
+		if !paths.CheckDir("languages", "go", "1.22.0") {
+			t.Errorf("expected go 1.22.0 to be installed")
+		}
+
+		lock, err := lockfile.Load("compendium.lock")
+		if err != nil {
+			t.Fatalf("loading compendium.lock: %v", err)
+		}
+		if len(lock.Languages) != 1 || lock.Languages[0].Name != "go" {
+			t.Errorf("lock.Languages = %+v, want go entry", lock.Languages)
+		}
+		if len(lock.Packages.Lockfiles) != 0 {
+			t.Errorf("lock.Packages.Lockfiles = %+v, want missing package omitted", lock.Packages.Lockfiles)
+		}
+		if !strings.Contains(errOut.String(), `"npm"`) || !strings.Contains(errOut.String(), "package-lock.json") {
+			t.Errorf("stderr = %q, want warning naming missing npm lockfile", errOut.String())
+		}
+		if strings.Contains(out.String(), "lockfile up to date") {
+			t.Errorf("stdout unexpectedly reported lockfile up to date when a package lockfile is missing:\n%s", out.String())
+		}
+	})
+
+	t.Run("normal install preserves existing digest when package lockfile is deleted", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+
+		writeFile(t, "compendium.toml", tomlWithPkg)
+		initialLock := &lockfile.Lockfile{
+			Meta: lockfile.Meta{
+				Schema:            lockfile.CurrentSchema,
+				Project:           "demo",
+				CompendiumVersion: "0.1.2",
+				Platforms:         []string{runtime.GOOS + "-" + runtime.GOARCH},
+				Registry:          lockfile.RegistryMeta{Source: "public", IndexVersion: "2"},
+			},
+			Languages: []lockfile.Entry{
+				{
+					Name:    "go",
+					Spec:    "1.22.0",
+					Version: "1.22.0",
+					Source:  lockfile.SourceRegistry,
+					Artifacts: []lockfile.Artifact{
+						{
+							Platform: runtime.GOOS,
+							Arch:     runtime.GOARCH,
+							URL:      "https://example.com/go.tar.gz",
+							Checksum: "sha256:abc123",
+							Size:     123,
+						},
+					},
+				},
+			},
+			Packages: lockfile.PackagesSection{
+				Lockfiles: []lockfile.EcoLockRef{
+					{
+						Ecosystem: "npm",
+						Path:      "package-lock.json",
+						Digest:    "sha256:existingdigest",
+						Covers:    []string{"package-lock.json"},
+					},
+				},
+			},
+		}
+		if err := lockfile.Write("compendium.lock", initialLock); err != nil {
+			t.Fatalf("lockfile.Write: %v", err)
+		}
+
+		// Pre-install go so no downloads are needed, and point at an unreachable
+		// registry to verify the missing package does not trigger a lock rewrite.
+		paths := env.NewPathsWithRoot(filepath.Join(home, ".local", "compendium"))
+		if err := os.MkdirAll(paths.LanguageDir("go", "1.22.0"), 0o755); err != nil {
+			t.Fatalf("MkdirAll go: %v", err)
+		}
+
+		cmd := newInstallCmd("http://127.0.0.1:1/unreachable/index.json")
+		var out, errOut bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetErr(&errOut)
+
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("install failed: %v", err)
+		}
+
+		afterLock, err := lockfile.Load("compendium.lock")
+		if err != nil {
+			t.Fatalf("reloading compendium.lock: %v", err)
+		}
+		if len(afterLock.Packages.Lockfiles) != 1 || afterLock.Packages.Lockfiles[0].Digest != "sha256:existingdigest" {
+			t.Errorf("lock.Packages.Lockfiles = %+v, want existing digest preserved", afterLock.Packages.Lockfiles)
+		}
+		if !strings.Contains(errOut.String(), `"npm"`) || !strings.Contains(errOut.String(), "package-lock.json") {
+			t.Errorf("stderr = %q, want warning naming missing npm lockfile", errOut.String())
+		}
+		if strings.Contains(out.String(), "lockfile up to date") {
+			t.Errorf("stdout unexpectedly reported lockfile up to date when a package lockfile is missing:\n%s", out.String())
+		}
+	})
+
+	t.Run("normal install removes stale entry when package path changes to a missing file", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+
+		indexURL := registrytest.NewServer(t, "2", registrytest.TestFile{
+			Name:       "go",
+			Kind:       registrytest.LanguagesFile,
+			IndexEntry: registry.IndexEntry{Latest: "1.22.0"},
+			File: registry.ToolFile{
+				"1.22.0": {
+					Platforms: registry.PlatformMap{
+						runtime.GOOS: {runtime.GOARCH: {}},
+					},
+				},
+			},
+		})
+
+		writeFile(t, "compendium.toml", `[compendium]
+name = "demo"
+version = "1"
+min_compendium = "0.1.0"
+
+[registry]
+source = "public"
+
+[languages]
+go = "1.22.0"
+
+[packages]
+npm = "new/package-lock.json"
+`)
+		initialLock := &lockfile.Lockfile{
+			Meta: lockfile.Meta{
+				Schema:            lockfile.CurrentSchema,
+				Project:           "demo",
+				CompendiumVersion: "0.1.2",
+				Platforms:         []string{runtime.GOOS + "-" + runtime.GOARCH},
+				Registry:          lockfile.RegistryMeta{Source: "public", IndexVersion: "2"},
+			},
+			Languages: []lockfile.Entry{
+				{
+					Name:    "go",
+					Spec:    "1.22.0",
+					Version: "1.22.0",
+					Source:  lockfile.SourceRegistry,
+					Artifacts: []lockfile.Artifact{
+						{
+							Platform: runtime.GOOS,
+							Arch:     runtime.GOARCH,
+							URL:      "https://example.com/go.tar.gz",
+							Checksum: "sha256:abc123",
+							Size:     123,
+						},
+					},
+				},
+			},
+			Packages: lockfile.PackagesSection{
+				Lockfiles: []lockfile.EcoLockRef{
+					{
+						Ecosystem: "npm",
+						Path:      "old/package-lock.json",
+						Digest:    "sha256:olddigest",
+						Covers:    []string{"old/package-lock.json"},
+					},
+				},
+			},
+		}
+		if err := lockfile.Write("compendium.lock", initialLock); err != nil {
+			t.Fatalf("lockfile.Write: %v", err)
+		}
+
+		paths := env.NewPathsWithRoot(filepath.Join(home, ".local", "compendium"))
+		if err := os.MkdirAll(paths.LanguageDir("go", "1.22.0"), 0o755); err != nil {
+			t.Fatalf("MkdirAll go: %v", err)
+		}
+
+		cmd := newInstallCmd(indexURL)
+		var out, errOut bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetErr(&errOut)
+
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("install failed: %v", err)
+		}
+
+		afterLock, err := lockfile.Load("compendium.lock")
+		if err != nil {
+			t.Fatalf("reloading compendium.lock: %v", err)
+		}
+		if len(afterLock.Packages.Lockfiles) != 0 {
+			t.Errorf("lock.Packages.Lockfiles = %+v, want stale old/package-lock.json entry removed", afterLock.Packages.Lockfiles)
+		}
+		if !strings.Contains(errOut.String(), "new/package-lock.json") {
+			t.Errorf("stderr = %q, want warning naming new/package-lock.json", errOut.String())
+		}
+		if strings.Contains(out.String(), "lockfile up to date") {
+			t.Errorf("stdout unexpectedly reported lockfile up to date:\n%s", out.String())
+		}
+	})
+
+	t.Run("frozen install fails when package lockfile is missing", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		t.Setenv("HOME", t.TempDir())
+
+		writeFile(t, "compendium.toml", tomlWithPkg)
+
+		cmd := newInstallCmd("http://127.0.0.1:1/unreachable/index.json")
+		var out, errOut bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetErr(&errOut)
+		cmd.SetArgs([]string{"--frozen"})
+
+		err := cmd.Execute()
+		if err == nil {
+			t.Fatal("expected install --frozen to fail for missing package lockfile, got nil")
+		}
+		if !strings.Contains(err.Error(), "checking package lockfiles") || !strings.Contains(err.Error(), "package-lock.json") {
+			t.Errorf("error = %q, want missing package-lock.json error", err)
+		}
+		if _, statErr := os.Stat("compendium.lock"); !os.IsNotExist(statErr) {
+			t.Errorf("compendium.lock should not exist, stat err = %v", statErr)
+		}
+	})
+
+	t.Run("hard package error also reports missing lockfiles", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		t.Setenv("HOME", t.TempDir())
+
+		writeFile(t, "compendium.toml", `[compendium]
+name = "demo"
+version = "1"
+min_compendium = "0.1.0"
+
+[registry]
+source = "public"
+
+[languages]
+go = "1.22.0"
+
+[packages]
+npm = "package-lock.json"
+uv = "uv.lock"
+`)
+		if err := os.Mkdir("uv.lock", 0o755); err != nil {
+			t.Fatalf("Mkdir uv.lock: %v", err)
+		}
+
+		cmd := newInstallCmd("http://127.0.0.1:1/unreachable/index.json")
+		var out, errOut bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetErr(&errOut)
+
+		err := cmd.Execute()
+		if err == nil {
+			t.Fatal("expected install to fail when uv.lock is a directory, got nil")
+		}
+		if !strings.Contains(err.Error(), `"npm"`) || !strings.Contains(err.Error(), `"uv"`) {
+			t.Errorf("error = %q, want it to report both missing npm and hard uv error", err)
+		}
+		if _, statErr := os.Stat("compendium.lock"); !os.IsNotExist(statErr) {
+			t.Errorf("compendium.lock should not exist, stat err = %v", statErr)
+		}
+	})
 }

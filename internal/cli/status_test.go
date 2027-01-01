@@ -257,6 +257,70 @@ cpp = "gcc@12.2.1"
 	}
 }
 
+func TestStatusCmdMissingPackageLockfile(t *testing.T) {
+	tests := []struct {
+		name      string
+		lockfiles []lockfile.EcoLockRef
+	}{
+		{
+			name:      "omitted from lockfile",
+			lockfiles: nil,
+		},
+		{
+			name: "empty digest in lockfile",
+			lockfiles: []lockfile.EcoLockRef{{
+				Ecosystem: "npm",
+				Path:      "package-lock.json",
+				Digest:    "",
+			}},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			project := t.TempDir()
+			home := t.TempDir()
+			t.Chdir(project)
+			t.Setenv("HOME", home)
+
+			writeFile(t, "compendium.toml", statusTOML+`
+[packages]
+npm = "package-lock.json"
+`)
+
+			lock := statusLock("1.22.0")
+			lock.Packages.Lockfiles = tc.lockfiles
+			if err := lockfile.Write("compendium.lock", lock); err != nil {
+				t.Fatalf("writing lockfile: %v", err)
+			}
+
+			dir := filepath.Join(home, ".local", "compendium", "languages", "go", "1.22.0")
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatalf("creating install dir: %v", err)
+			}
+
+			cmd := newStatusCmd()
+			var out, errOut bytes.Buffer
+			cmd.SetOut(&out)
+			cmd.SetErr(&errOut)
+
+			err := cmd.Execute()
+			if !errors.Is(err, errReported) {
+				t.Fatalf("error = %v, want %v", err, errReported)
+			}
+			if strings.Contains(out.String(), "environment in sync") {
+				t.Errorf("stdout unexpectedly reported environment in sync:\n%s", out.String())
+			}
+			if !strings.Contains(errOut.String(), "package lockfiles") || !strings.Contains(errOut.String(), "generate it") {
+				t.Errorf("stderr = %q, want package lockfiles warning with generate hint", errOut.String())
+			}
+			if strings.Contains(errOut.String(), "compendium install") {
+				t.Errorf("stderr unexpectedly suggested running compendium install:\n%s", errOut.String())
+			}
+		})
+	}
+}
+
 func writeFile(t *testing.T, name, content string) {
 	t.Helper()
 	if err := os.WriteFile(name, []byte(content), 0o644); err != nil {

@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"runtime"
+	"slices"
 
 	"github.com/ileanmjr88/compendium/internal/config"
 	"github.com/ileanmjr88/compendium/internal/env"
@@ -65,14 +66,24 @@ func newStatusCmd() *cobra.Command {
 			// status reports, it never fails the build. An entry that could not be
 			// hashed is absent from the map, so Diff reports it as drift; print the
 			// underlying cause too so the user sees why, not just the symptom.
-			pkgs, err := resolvePackages(".", cfg.Packages)
-			if err != nil {
-				ui.Fprint(errOut, ui.Warning, "package lockfiles", err.Error())
+			pkgs, missingPkgs, err := resolvePackages(".", cfg.Packages)
+			pkgErr := errors.Join(append(missingPkgs, err)...)
+			if pkgErr != nil {
+				ui.Fprint(errOut, ui.Warning, "package lockfiles", pkgErr.Error())
 			}
 
 			changes := lockfile.Diff(*cfg, lock, pkgDigests(pkgs), runtime.GOOS, runtime.GOARCH)
-			drifted := len(changes) > 0
-			if drifted {
+			// Drop Added/DigestChange for unresolved packages from the "run
+			// compendium install" banner: install cannot create or fix a
+			// missing/unreadable ecosystem lockfile, and pkgErr already printed
+			// the actionable hint above. Keep SpecChanged/Removed since install
+			// can still clean up stale lockfile entries.
+			changes = slices.DeleteFunc(changes, func(c lockfile.Change) bool {
+				_, ok := pkgs[c.Name]
+				return c.Section == lockfile.SectionPackage && !ok &&
+					(c.Kind == lockfile.Added || c.Kind == lockfile.DigestChange)
+			})
+			if len(changes) > 0 {
 				if lockExist {
 					ui.Fprint(errOut, ui.Warning, "lockfile out of date", "run `compendium install`")
 				} else {
@@ -80,6 +91,7 @@ func newStatusCmd() *cobra.Command {
 				}
 				printChanges(errOut, changes)
 			}
+			drifted := len(changes) > 0 || pkgErr != nil
 
 			paths, err := env.NewPaths()
 			if err != nil {

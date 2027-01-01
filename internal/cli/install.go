@@ -85,12 +85,29 @@ func newInstallCmd(indexURL string) *cobra.Command {
 			// Hash every declared ecosystem lockfile before diffing: Diff compares
 			// these against what the lock recorded, and buildResolved writes the new
 			// values back. A missing or unreadable file is fatal during install.
-			pkgs, err := resolvePackages(".", cfg.Packages)
+			pkgs, missingPkgs, err := resolvePackages(".", cfg.Packages)
 			if err != nil {
-				return fmt.Errorf("checking package lockfiles: %w", err)
+				return fmt.Errorf("checking package lockfiles: %w", errors.Join(append(missingPkgs, err)...))
+			}
+			if opts.frozen && len(missingPkgs) > 0 {
+				return fmt.Errorf("checking package lockfiles: %w", errors.Join(missingPkgs...))
 			}
 
 			changes := lockfile.Diff(*cfg, lock, pkgDigests(pkgs), runtime.GOOS, runtime.GOARCH)
+			filtered := make([]lockfile.Change, 0, len(changes))
+			for _, c := range changes {
+				_, ok := pkgs[c.Name]
+				if c.Section == lockfile.SectionPackage && !ok {
+					switch c.Kind {
+					case lockfile.Added, lockfile.DigestChange:
+						continue // drop it
+					case lockfile.SpecChanged:
+						c.Kind = lockfile.Removed
+					}
+				}
+				filtered = append(filtered, c)
+			}
+			changes = filtered
 			needsLockUpdate := len(changes) > 0 || !lockExisted
 			if opts.frozen && needsLockUpdate {
 				return errors.New("compendium.lock is out of date: run `compendium install` to update it")
@@ -171,8 +188,14 @@ func newInstallCmd(indexURL string) *cobra.Command {
 				if err := lockfile.Write("compendium.lock", lock); err != nil {
 					return fmt.Errorf("writing lockfile: %w", err)
 				}
-			} else {
+			} else if len(missingPkgs) == 0 {
 				ui.Fprint(out, ui.Success, "lockfile up to date", "")
+			}
+
+			if len(missingPkgs) > 0 {
+				for _, m := range missingPkgs {
+					ui.Fprint(errOut, ui.Warning, m.Error(), "")
+				}
 			}
 
 			ui.Fprint(out, ui.Success, "environment ready", "")
@@ -399,18 +422,40 @@ func pkgDigests(pkgs map[string]pkglock.Result) map[string]string {
 	return out
 }
 
-func resolvePackages(root string, pkgs config.Packages) (map[string]pkglock.Result, error) {
+func allNotFound(err error) bool {
+	if err == nil {
+		return false
+	}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		subs := joined.Unwrap()
+		if len(subs) == 0 {
+			return false
+		}
+		for _, sub := range subs {
+			if !allNotFound(sub) {
+				return false
+			}
+		}
+		return true
+	}
+	return errors.Is(err, pkglock.ErrNotFound)
+}
+
+func resolvePackages(root string, pkgs config.Packages) (map[string]pkglock.Result, []error, error) {
 	out := make(map[string]pkglock.Result, len(pkgs))
 	var errs []error
+	var missing []error
 	for eco, declared := range pkgs {
 		r, err := pkglock.Resolve(root, eco, declared)
-		if err != nil {
+		if allNotFound(err) {
+			missing = append(missing, err)
+		} else if err != nil {
 			errs = append(errs, err)
 		} else {
 			out[eco] = r
 		}
 	}
-	return out, errors.Join(errs...)
+	return out, missing, errors.Join(errs...)
 }
 
 // buildMeta assembles the lock's [meta] block from the current config, the
