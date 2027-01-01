@@ -4,6 +4,7 @@
 package pkglock
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -27,6 +28,10 @@ func TestPreflightMissingFile(t *testing.T) {
 	err := preflight(r, "vcpkg", []string{"nope.json"})
 	if err == nil {
 		t.Fatal("want an error for a missing file, got nil")
+	}
+
+	if !errors.Is(err, ErrNotFound) {
+		t.Errorf("want: %v, got: %v", ErrNotFound, err)
 	}
 
 	msg := err.Error()
@@ -54,6 +59,10 @@ func TestPreflightDirectory(t *testing.T) {
 	if err == nil {
 		t.Fatal("want an error for a directory, got nil")
 	}
+	if errors.Is(err, ErrNotFound) {
+		t.Fatalf("got %v, want no error", ErrNotFound)
+	}
+
 	if !strings.Contains(err.Error(), "not a regular file") {
 		t.Errorf("want a not-a-regular-file error, got:\n%v", err)
 	}
@@ -76,6 +85,10 @@ func TestPreflightUnreadable(t *testing.T) {
 	if err == nil {
 		t.Skip("file was readable anyway (running as root?) — permissions not enforced here")
 	}
+	if errors.Is(err, ErrNotFound) {
+		t.Fatalf("got %v, want no error", ErrNotFound)
+	}
+
 	if !strings.Contains(err.Error(), "not readable") {
 		t.Errorf("want a not-readable error, got:\n%v", err)
 	}
@@ -157,6 +170,9 @@ func TestPreflightRejectsEscape(t *testing.T) {
 			err := preflight(r, "go", []string{tt.path})
 			if err == nil {
 				t.Fatalf("preflight(%q) = nil, want containment error", tt.path)
+			}
+			if errors.Is(err, ErrNotFound) {
+				t.Fatalf("got %v, want no error", ErrNotFound)
 			}
 			if strings.Contains(err.Error(), "was not found") {
 				t.Errorf("preflight(%q) reported not found instead of containment failure:\n%v", tt.path, err)

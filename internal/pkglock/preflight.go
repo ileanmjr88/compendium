@@ -31,10 +31,10 @@ func preflight(root *os.Root, ecosystem string, paths []string) error {
 		info, err := root.Stat(p)
 		if errors.Is(err, fs.ErrNotExist) {
 			errs = append(errs, fmt.Errorf(
-				"package %q references lockfile %q but it was not found\n"+
+				"package %q references lockfile %q but it was %w\n"+
 					"  expected at: %s\n"+
 					"  hint: generate it, or remove the entry from [packages]",
-				ecosystem, p, abs,
+				ecosystem, p, ErrNotFound, abs,
 			))
 			continue
 		} else if err != nil {
